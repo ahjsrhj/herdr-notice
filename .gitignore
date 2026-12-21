@@ -1,0 +1,6 @@
+# Build outputs
+/dist/
+*.test
+coverage.out
+coverage.html
+coverage/

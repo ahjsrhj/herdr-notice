@@ -1,0 +1,1381 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/herdr/herdr-notice/internal/config"
+	"github.com/herdr/herdr-notice/internal/hc"
+	"github.com/herdr/herdr-notice/internal/notifier/bark"
+)
+
+// Engine tracks terminal state and turns hc stream messages into Bark
+// notifications. All state transitions happen under mu; summary reads and
+// notifier calls happen after the lock is released.
+type Engine struct {
+	cfg       config.Config
+	stream    Stream
+	notifier  Notifier
+	clock     Clock
+	logger    *slog.Logger
+	localHost string
+
+	scope         string
+	allowMachines map[string]struct{}
+	denyMachines  map[string]struct{}
+
+	minWorking         time.Duration
+	stuckTimeout       time.Duration
+	stuckCooldown      time.Duration
+	stuckCheckInterval time.Duration
+
+	screenReader       ScreenReader
+	fetchScreenSummary bool
+	notifyOnIdle       bool
+	readTimeout        time.Duration
+	readLines          int
+	readMaxParallel    int
+
+	activeLevel     bark.Level
+	urgentLevel     bark.Level
+	sound           string
+	groupPrefix     string
+	summaryMaxLines int
+	summaryMaxChars int
+	icon            string
+
+	mu        sync.Mutex
+	terminals map[string]*trackedTerminal
+	summary   *summaryPool
+	closeOnce sync.Once
+}
+
+type trackedTerminal struct {
+	key     string
+	machine string
+	remote  bool
+
+	parent string
+	labels map[string]string
+	title  string
+	cwd    string
+	name   string
+	turn   uint64
+
+	reported   bool
+	knownAgent bool
+
+	currentStatus *hc.Status
+	lastStatus    *hc.Status
+
+	workingSince        *time.Time
+	cycleActive         bool
+	cycleEligible       bool
+	cycleEndedAt        time.Time
+	alreadyNotifiedDone bool
+
+	lastActivityAt time.Time
+	lifecycle      uint64
+	synthetic      bool
+	terminated     bool
+	observedState  string
+
+	role   Role
+	policy NoticePolicy
+
+	stuckActive       bool
+	stuckFingerprint  string
+	stuckLastNotified time.Time
+	cooldowns         map[string]time.Time
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time { return time.Now() }
+
+func (realClock) NewTicker(d time.Duration) Ticker {
+	if d <= 0 {
+		d = time.Second
+	}
+	return &realTicker{ticker: time.NewTicker(d)}
+}
+
+type realTicker struct {
+	ticker *time.Ticker
+}
+
+func (t *realTicker) Chan() <-chan time.Time { return t.ticker.C }
+func (t *realTicker) Stop()                  { t.ticker.Stop() }
+
+type hcScreenReader struct {
+	binary string
+	lines  int
+}
+
+func (r hcScreenReader) ReadScreenSummary(ctx context.Context, terminal string) (string, error) {
+	return hc.ReadScreenSummary(ctx, r.binary, terminal, r.lines)
+}
+
+// New builds an Engine. When Options.Stream is nil, New creates an
+// hc.EventStream from Config.HC so callers can use Engine.Run directly.
+func New(opts Options) (*Engine, error) {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	clock := opts.Clock
+	if clock == nil {
+		clock = realClock{}
+	}
+
+	cfg := opts.Config
+	if reflect.DeepEqual(cfg, config.Config{}) {
+		cfg = config.DefaultConfig()
+	}
+	scope := cfg.Scope
+	if scope == "" {
+		scope = config.ScopeLocal
+	}
+	if scope != config.ScopeLocal && scope != config.ScopeAll {
+		return nil, fmt.Errorf("engine: invalid scope %q", scope)
+	}
+	if cfg.MinWorkingSeconds < 0 {
+		return nil, errors.New("engine: min_working_seconds must not be negative")
+	}
+	if cfg.SubagentStuckTimeoutMinutes < 0 {
+		return nil, errors.New("engine: subagent_stuck_timeout_minutes must not be negative")
+	}
+	if cfg.StuckCooldownSeconds < 0 {
+		return nil, errors.New("engine: stuck_cooldown_seconds must not be negative")
+	}
+
+	notif := cfg.Notification
+	if notif == (config.NotificationConfig{}) {
+		notif = config.DefaultConfig().Notification
+	} else {
+		if notif.ActiveLevel == "" {
+			notif.ActiveLevel = "active"
+		}
+		if notif.UrgentLevel == "" {
+			notif.UrgentLevel = "timeSensitive"
+		}
+		if notif.GroupPrefix == "" {
+			notif.GroupPrefix = "herdr-notice"
+		}
+		if notif.SummaryMaxLines <= 0 {
+			notif.SummaryMaxLines = 3
+		}
+		if notif.SummaryMaxChars <= 0 {
+			notif.SummaryMaxChars = 280
+		}
+	}
+	if notif.SummaryMaxLines > 3 {
+		return nil, errors.New("engine: notification.summary_max_lines must be at most 3")
+	}
+	activeLevel := bark.Level(notif.ActiveLevel)
+	urgentLevel := bark.Level(notif.UrgentLevel)
+	if !validBarkLevel(activeLevel) {
+		return nil, fmt.Errorf("engine: invalid notification.active_level %q", notif.ActiveLevel)
+	}
+	if !validBarkLevel(urgentLevel) {
+		return nil, fmt.Errorf("engine: invalid notification.urgent_level %q", notif.UrgentLevel)
+	}
+
+	hcBin := strings.TrimSpace(cfg.HC.Binary)
+	if hcBin == "" {
+		hcBin = "hc"
+	}
+	readLines := cfg.HC.ReadLines
+	if readLines <= 0 {
+		readLines = hc.DefaultReadLines
+	}
+	readTimeout := time.Duration(cfg.HC.ReadTimeoutSeconds) * time.Second
+	if readTimeout <= 0 {
+		readTimeout = hc.DefaultReadTimeout
+	}
+	readMaxParallel := cfg.HC.ReadMaxParallel
+	if readMaxParallel <= 0 {
+		readMaxParallel = 4
+	}
+
+	localHost := strings.TrimSpace(cfg.MachineName)
+	if localHost == "" {
+		hostname := opts.Hostname
+		if hostname == nil {
+			hostname = os.Hostname
+		}
+		host, err := hostname()
+		host = strings.TrimSpace(host)
+		switch {
+		case err != nil:
+			logger.Warn("hostname lookup failed; using fallback device name", "error", err.Error())
+			localHost = UnknownHost
+		case host == "":
+			logger.Warn("hostname is empty; using fallback device name")
+			localHost = UnknownHost
+		default:
+			localHost = host
+		}
+	}
+	localHost = strings.TrimSpace(localHost)
+	if localHost == "" {
+		localHost = UnknownHost
+	}
+
+	reader := opts.ScreenReader
+	if reader == nil {
+		reader = hcScreenReader{binary: hcBin, lines: readLines}
+	}
+
+	stream := opts.Stream
+	if stream == nil {
+		var err error
+		stream, err = hc.NewEventStream(hc.StreamOptions{
+			Binary:           hcBin,
+			HeartbeatTimeout: time.Duration(cfg.HC.HeartbeatTimeoutSeconds) * time.Second,
+			ReconnectInitial: time.Duration(cfg.HC.ReconnectInitialSeconds) * time.Second,
+			ReconnectMax:     time.Duration(cfg.HC.ReconnectMaxSeconds) * time.Second,
+			Logger:           logger,
+			Now:              clock.Now,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("engine: create hc event stream: %w", err)
+		}
+	}
+
+	checkInterval := opts.StuckCheckInterval
+	if checkInterval <= 0 {
+		checkInterval = 15 * time.Second
+	}
+
+	e := &Engine{
+		cfg:                cfg,
+		stream:             stream,
+		notifier:           opts.Notifier,
+		clock:              clock,
+		logger:             logger,
+		localHost:          localHost,
+		scope:              scope,
+		allowMachines:      normalizeMachineSet(cfg.Machines.Allow),
+		denyMachines:       normalizeMachineSet(cfg.Machines.Deny),
+		minWorking:         time.Duration(cfg.MinWorkingSeconds) * time.Second,
+		stuckTimeout:       time.Duration(cfg.SubagentStuckTimeoutMinutes) * time.Minute,
+		stuckCooldown:      time.Duration(cfg.StuckCooldownSeconds) * time.Second,
+		stuckCheckInterval: checkInterval,
+		screenReader:       reader,
+		fetchScreenSummary: opts.FetchScreenSummary,
+		notifyOnIdle:       opts.NotifyOnIdle,
+		readTimeout:        readTimeout,
+		readLines:          readLines,
+		readMaxParallel:    readMaxParallel,
+		activeLevel:        activeLevel,
+		urgentLevel:        urgentLevel,
+		sound:              notif.Sound,
+		groupPrefix:        notif.GroupPrefix,
+		summaryMaxLines:    notif.SummaryMaxLines,
+		summaryMaxChars:    notif.SummaryMaxChars,
+		icon:               opts.Icon,
+		terminals:          make(map[string]*trackedTerminal),
+	}
+
+	if opts.FetchScreenSummary {
+		capacity := readMaxParallel * 8
+		if capacity < 16 {
+			capacity = 16
+		}
+		e.summary = newSummaryPool(
+			context.Background(),
+			readMaxParallel,
+			capacity,
+			reader,
+			opts.Notifier,
+			logger,
+			readTimeout,
+			notif.SummaryMaxLines,
+			notif.SummaryMaxChars,
+		)
+	}
+	return e, nil
+}
+
+func validBarkLevel(level bark.Level) bool {
+	switch level {
+	case bark.LevelActive, bark.LevelTimeSensitive, bark.LevelPassive, bark.LevelCritical:
+		return true
+	default:
+		return false
+	}
+}
+
+// Run consumes the configured hc stream and evaluates subagent stuck fallback
+// on an injected clock/ticker until ctx is canceled or the stream fails.
+// Callers should invoke Close after Run returns to stop summary workers.
+func (e *Engine) Run(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if e.stream == nil {
+		return errors.New("engine: stream is nil")
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var ticker Ticker
+	var tickerDone chan struct{}
+	if e.stuckTimeout > 0 {
+		ticker = e.clock.NewTicker(e.stuckCheckInterval)
+		if ticker != nil {
+			tickerDone = make(chan struct{})
+			go func() {
+				defer close(tickerDone)
+				ch := ticker.Chan()
+				for {
+					select {
+					case <-runCtx.Done():
+						return
+					case tickAt, ok := <-ch:
+						if !ok {
+							return
+						}
+						e.checkStuck(runCtx, tickAt)
+					}
+				}
+			}()
+		}
+	}
+
+	err := e.stream.Run(runCtx, func(msg hc.StreamMessage) error {
+		return e.HandleMessage(runCtx, msg)
+	})
+	cancel()
+	if ticker != nil {
+		ticker.Stop()
+	}
+	if tickerDone != nil {
+		<-tickerDone
+	}
+	return err
+}
+
+// HandleMessage processes one snapshot, event, heartbeat, missed, or unknown
+// stream message. It is exported for deterministic replay tests.
+func (e *Engine) HandleMessage(ctx context.Context, msg hc.StreamMessage) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := e.clock.Now()
+
+	e.mu.Lock()
+	var candidates []notificationCandidate
+	var err error
+	switch msg.Kind {
+	case hc.MessageSnapshot, hc.MessageMissed:
+		if msg.Snapshot == nil {
+			err = fmt.Errorf("engine: %s message without snapshot", msg.Kind)
+		} else {
+			e.applySnapshotLocked(msg.Snapshot, now)
+		}
+	case hc.MessageEvent:
+		if msg.Event == nil {
+			err = errors.New("engine: event message without event")
+		} else {
+			candidates = e.handleEventLocked(msg.Event, now)
+		}
+	case hc.MessageHeartbeat, hc.MessageUnknown:
+		// Heartbeats and future notification methods never refresh activity.
+	default:
+		// Unknown message kinds are ignored for forward compatibility.
+	}
+	e.mu.Unlock()
+
+	if err != nil {
+		return err
+	}
+	for _, candidate := range candidates {
+		e.dispatch(ctx, candidate)
+	}
+	return nil
+}
+
+// CheckStuck evaluates the silent-subagent fallback at the supplied time. It is
+// useful for deterministic tests and manual clock advances.
+func (e *Engine) CheckStuck(now time.Time) {
+	e.checkStuck(context.Background(), now)
+}
+
+func (e *Engine) checkStuck(ctx context.Context, now time.Time) {
+	e.mu.Lock()
+	candidates := e.checkStuckLocked(now)
+	e.mu.Unlock()
+	for _, candidate := range candidates {
+		e.dispatch(ctx, candidate)
+	}
+}
+
+func (e *Engine) dispatch(ctx context.Context, candidate notificationCandidate) {
+	if e.notifier == nil {
+		return
+	}
+	if candidate.needSummary && e.fetchScreenSummary && e.summary != nil {
+		if e.summary.submit(ctx, candidate) {
+			return
+		}
+		e.logger.Warn("screen summary queue full; using fallback body",
+			"terminal", candidate.terminalKey,
+		)
+	}
+	if err := e.notifier.Enqueue(candidate.notification); err != nil {
+		e.logger.Warn("notification enqueue failed",
+			"terminal", candidate.terminalKey,
+			"level", candidate.notification.Level,
+			"error", err.Error(),
+		)
+	}
+}
+
+// Snapshot returns a deep-copied, address-sorted view of tracked terminals.
+func (e *Engine) Snapshot() Snapshot {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	keys := make([]string, 0, len(e.terminals))
+	for key := range e.terminals {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	out := Snapshot{Terminals: make([]TerminalSnapshot, 0, len(keys))}
+	for _, key := range keys {
+		t := e.terminals[key]
+		out.Terminals = append(out.Terminals, TerminalSnapshot{
+			Address:             t.key,
+			Machine:             t.machine,
+			Remote:              t.remote,
+			Parent:              t.parent,
+			Labels:              cloneLabels(t.labels),
+			Title:               t.title,
+			Role:                t.role,
+			Policy:              t.policy,
+			CurrentStatus:       cloneStatus(t.currentStatus),
+			LastStatus:          cloneStatus(t.lastStatus),
+			WorkingSince:        cloneTime(t.workingSince),
+			LastActivityAt:      t.lastActivityAt,
+			Lifecycle:           t.lifecycle,
+			Working:             t.cycleActive,
+			Terminated:          t.terminated,
+			AlreadyNotifiedDone: t.alreadyNotifiedDone,
+			Stuck:               t.stuckActive,
+		})
+	}
+	return out
+}
+
+// Close stops background summary workers. It is safe to call multiple times.
+func (e *Engine) Close() error {
+	e.closeOnce.Do(func() {
+		if e.summary != nil {
+			e.summary.close()
+		}
+	})
+	return nil
+}
+
+func (e *Engine) applySnapshotLocked(snapshot *hc.Snapshot, now time.Time) {
+	next := make(map[string]*trackedTerminal, len(snapshot.Terminals))
+	for i := range snapshot.Terminals {
+		record := snapshot.Terminals[i]
+		if record.Address == "" || !e.includeAddress(record.Address) {
+			continue
+		}
+		st := e.newTerminalState(record, now)
+		if previous := e.terminals[record.Address]; previous != nil {
+			if !previous.synthetic {
+				st.lifecycle = previous.lifecycle
+			}
+			st.cooldowns = pruneCooldowns(previous.cooldowns, now)
+		}
+		if record.Status != nil {
+			st.currentStatus = cloneStatus(record.Status)
+			st.lastStatus = cloneStatus(record.Status)
+			st.knownAgent = true
+			st.role = computeRole(st)
+			if normalizeState(record.Status.State) == "working" {
+				st.startCycle(now)
+			}
+		}
+		st.observedState = statusFingerprint(st.currentStatus)
+		next[record.Address] = st
+	}
+	e.terminals = next
+}
+
+func (e *Engine) handleEventLocked(event *hc.Event, now time.Time) []notificationCandidate {
+	switch event.Type {
+	case hc.EventCreated, hc.EventRestarted:
+		return e.handleCreatedLocked(event, now)
+	case hc.EventStatus:
+		return e.handleStatusLocked(event, now)
+	case hc.EventTitle:
+		e.handleTitleLocked(event, now)
+	case hc.EventTurn:
+		e.handleTurnLocked(event, now)
+	case hc.EventLabels:
+		e.handleLabelsLocked(event, now)
+	case hc.EventFinished:
+		return e.handleFinishedLocked(event, now)
+	case hc.EventLost:
+		return e.handleLostLocked(event, now)
+	case hc.EventRemoved:
+		e.handleRemovedLocked(event)
+	case hc.EventKeep, hc.EventSize, hc.EventForeground:
+		e.touchLocked(event.Terminal, now)
+	default:
+		// Unknown future events keep the connection alive but do not mutate
+		// terminal state or activity timers.
+	}
+	return nil
+}
+
+func (e *Engine) handleCreatedLocked(event *hc.Event, now time.Time) []notificationCandidate {
+	record := event.Data.Terminal
+	if record == nil {
+		record = event.Data.Record
+	}
+	if record == nil || record.Address == "" || !e.includeAddress(record.Address) {
+		return nil
+	}
+
+	lifecycle := uint64(1)
+	if previous := e.terminals[record.Address]; previous != nil && !previous.synthetic {
+		lifecycle = previous.lifecycle + 1
+	}
+	st := e.newTerminalState(*record, now)
+	st.lifecycle = lifecycle
+	e.terminals[record.Address] = st
+	if st.terminated {
+		return nil
+	}
+	if record.Status != nil {
+		st.observedState = "none"
+		return e.applyStatusLocked(st, record.Status, now)
+	}
+	st.observedState = "none"
+	return nil
+}
+
+func (e *Engine) handleStatusLocked(event *hc.Event, now time.Time) []notificationCandidate {
+	st := e.ensureTrackedLocked(event.Terminal, now)
+	if st == nil {
+		return nil
+	}
+	st.lastActivityAt = now
+	st.clearStuckForActivity()
+
+	if event.Data.Reported != nil && *event.Data.Reported {
+		st.knownAgent = true
+	}
+	if len(event.Data.Records) > 0 {
+		st.knownAgent = true
+	}
+	// Any status event, including a clear, means the program has reported.
+	st.knownAgent = true
+	if st.terminated {
+		return nil
+	}
+
+	if event.Data.Status == nil {
+		oldRole := st.role
+		oldObserved := st.observedState
+		st.role = computeRole(st)
+		if st.role != oldRole {
+			st.cooldowns = make(map[string]time.Time)
+		}
+		st.currentStatus = nil
+		st.observedState = "none"
+		if oldObserved != "" && oldObserved != "none" && oldObserved != "working" {
+			st.deleteCooldownForObserved(oldRole, oldObserved)
+		}
+		// Keep lastStatus, workingSince, cycleActive, and
+		// alreadyNotifiedDone across the clear event.
+		return nil
+	}
+	return e.applyStatusLocked(st, event.Data.Status, now)
+}
+
+func (e *Engine) applyStatusLocked(st *trackedTerminal, status *hc.Status, now time.Time) []notificationCandidate {
+	if status == nil {
+		return nil
+	}
+	newStatus := cloneStatus(status)
+	oldObserved := st.observedState
+	oldRole := st.role
+
+	st.currentStatus = newStatus
+	st.lastStatus = cloneStatus(newStatus)
+	st.knownAgent = true
+	newRole := computeRole(st)
+	st.role = newRole
+	if newRole != oldRole {
+		st.cooldowns = make(map[string]time.Time)
+	}
+	newObserved := statusFingerprint(newStatus)
+	if oldObserved != newObserved {
+		st.deleteCooldownForObserved(oldRole, oldObserved)
+	}
+	st.observedState = newObserved
+
+	state := normalizeState(newStatus.State)
+	switch state {
+	case "working":
+		if !st.cycleActive {
+			st.startCycle(now)
+		}
+		return nil
+
+	case "done", "idle":
+		hadActiveCycle := st.cycleActive
+		st.endCycle(now)
+		if oldObserved == newObserved {
+			return nil
+		}
+		if !hadActiveCycle || !st.cycleEligible {
+			return nil
+		}
+		if st.role != RoleMain || !policyAllowsCompletion(st.role, st.policy) || st.alreadyNotifiedDone {
+			return nil
+		}
+		if state == "idle" && !e.notifyOnIdle {
+			return nil
+		}
+		duration, ok := st.cycleDuration()
+		if !ok || duration < e.minWorking {
+			return nil
+		}
+		st.alreadyNotifiedDone = true
+		if state == "idle" {
+			return []notificationCandidate{e.buildCandidate(
+				st,
+				kindMainIdle,
+				st.lastStatus,
+				"当前工作已结束并进入空闲状态。",
+				completionMessageID(st, kindMainIdle),
+			)}
+		}
+		return []notificationCandidate{e.buildCandidate(
+			st,
+			kindMainDone,
+			st.lastStatus,
+			"工作已完成，详情请在 herdr 中查看。",
+			completionMessageID(st, kindMainDone),
+		)}
+
+	case "blocked":
+		st.endCycle(now)
+		st.cycleEligible = false
+		if oldObserved == newObserved {
+			e.logger.Debug("duplicate blocked state ignored",
+				"terminal", st.key,
+				"state", newObserved,
+			)
+			return nil
+		}
+		if !policyAllowsImmediate(st.role, st.policy) {
+			return nil
+		}
+		kind := blockedKind(newStatus)
+		if kind != "" && kind != "permission" && kind != "question" && kind != "auth" {
+			e.logger.Warn("unknown blocked kind; treating as urgent",
+				"terminal", st.key,
+				"kind", kind,
+			)
+		}
+		if e.cooldownActive(st, newObserved, now) {
+			e.logger.Debug("blocked notification suppressed by cooldown",
+				"terminal", st.key,
+				"state", newObserved,
+			)
+			return nil
+		}
+		e.setCooldown(st, newObserved, now)
+		return []notificationCandidate{e.buildCandidate(
+			st,
+			kindBlocked,
+			st.lastStatus,
+			"需要处理阻塞状态，详情请在 herdr 中查看。",
+			statusMessageID(st, kindBlocked, newObserved),
+		)}
+
+	case "error":
+		st.endCycle(now)
+		st.cycleEligible = false
+		if oldObserved == newObserved {
+			e.logger.Debug("duplicate error state ignored",
+				"terminal", st.key,
+			)
+			return nil
+		}
+		if !policyAllowsImmediate(st.role, st.policy) {
+			return nil
+		}
+		if e.cooldownActive(st, newObserved, now) {
+			e.logger.Debug("error notification suppressed by cooldown",
+				"terminal", st.key,
+			)
+			return nil
+		}
+		e.setCooldown(st, newObserved, now)
+		return []notificationCandidate{e.buildCandidate(
+			st,
+			kindError,
+			st.lastStatus,
+			"Agent 报告了错误，详情请在 herdr 中查看。",
+			statusMessageID(st, kindError, newObserved),
+		)}
+
+	default:
+		st.endCycle(now)
+		st.cycleEligible = false
+		return nil
+	}
+}
+
+func (e *Engine) handleTitleLocked(event *hc.Event, now time.Time) {
+	st := e.ensureTrackedLocked(event.Terminal, now)
+	if st == nil {
+		return
+	}
+	st.lastActivityAt = now
+	st.clearStuckForActivity()
+	st.title = event.Data.Title
+}
+
+func (e *Engine) handleTurnLocked(event *hc.Event, now time.Time) {
+	st := e.ensureTrackedLocked(event.Terminal, now)
+	if st == nil {
+		return
+	}
+	st.lastActivityAt = now
+	st.clearStuckForActivity()
+	if event.Data.Turn != nil {
+		st.turn = *event.Data.Turn
+	}
+}
+
+func (e *Engine) handleLabelsLocked(event *hc.Event, now time.Time) {
+	st := e.ensureTrackedLocked(event.Terminal, now)
+	if st == nil {
+		return
+	}
+	st.lastActivityAt = now
+	st.clearStuckForActivity()
+
+	oldRole := st.role
+	oldPolicy := st.policy
+
+	labels := event.Data.Labels
+	if labels == nil && event.Data.Record != nil {
+		labels = event.Data.Record.Labels
+	}
+	if labels != nil {
+		st.labels = cloneLabels(labels)
+	}
+	if record := event.Data.Record; record != nil {
+		if record.State != "" {
+			// A full hc Terminal record carries every metadata field, including
+			// explicit empty values. Apply them as a replacement.
+			st.parent = normalizeParent(record.Parent)
+			st.title = record.Title
+			st.cwd = record.Cwd
+			st.name = stringValue(record.Name)
+			st.reported = record.Reported
+			st.turn = record.Turn
+		} else {
+			// Be tolerant of partial records in tests/forward-compatible
+			// emitters: only apply fields that were actually supplied.
+			if record.Parent != nil {
+				st.parent = normalizeParent(record.Parent)
+			}
+			if record.Title != "" {
+				st.title = record.Title
+			}
+			if record.Cwd != "" {
+				st.cwd = record.Cwd
+			}
+			if record.Name != nil {
+				st.name = stringValue(record.Name)
+			}
+			if record.Turn != 0 {
+				st.turn = record.Turn
+			}
+		}
+		if record.Reported || len(record.Records) > 0 || record.Status != nil {
+			st.knownAgent = true
+		}
+	}
+	if isAgentLabel(st.labels) {
+		st.knownAgent = true
+	}
+	st.role = computeRole(st)
+	st.policy = e.parsePolicy(st.labels, st.key)
+
+	if st.role != oldRole || st.policy != oldPolicy {
+		st.observedState = statusFingerprint(st.currentStatus)
+		st.cooldowns = make(map[string]time.Time)
+		st.stuckActive = false
+		st.stuckFingerprint = ""
+		st.stuckLastNotified = time.Time{}
+	}
+}
+
+func (e *Engine) handleFinishedLocked(event *hc.Event, now time.Time) []notificationCandidate {
+	st := e.ensureTrackedLocked(event.Terminal, now)
+	if st == nil {
+		return nil
+	}
+	st.lastActivityAt = now
+	st.clearStuckForActivity()
+	if st.terminated {
+		return nil
+	}
+
+	st.endCycle(now)
+	eligibleCycle := st.cycleEligible
+	st.cycleEligible = false
+	st.terminated = true
+	st.currentStatus = nil
+	st.observedState = "terminated"
+	st.cooldowns = make(map[string]time.Time)
+
+	reason := stringValue(event.Data.Reason)
+	killed, abnormal, normal := classifyExit(reason, event.Data.ExitCode, event.Data.Signal)
+	if killed {
+		return nil
+	}
+	if abnormal {
+		if !policyAllowsUrgentExit(st.role, st.policy) {
+			return nil
+		}
+		return []notificationCandidate{e.buildCandidate(
+			st,
+			kindAbnormalExit,
+			st.lastStatus,
+			exitFallback(reason, event.Data.ExitCode),
+			lifecycleMessageID(st, kindAbnormalExit),
+		)}
+	}
+	if !normal {
+		return nil
+	}
+
+	switch st.role {
+	case RoleMain:
+		if !eligibleCycle || st.alreadyNotifiedDone || !policyAllowsCompletion(st.role, st.policy) {
+			return nil
+		}
+		if st.lastStatus != nil {
+			state := normalizeState(st.lastStatus.State)
+			if state == "blocked" || state == "error" {
+				return nil
+			}
+		}
+		duration, ok := st.cycleDuration()
+		if !ok || duration < e.minWorking {
+			return nil
+		}
+		st.alreadyNotifiedDone = true
+		return []notificationCandidate{e.buildCandidate(
+			st,
+			kindMainDone,
+			st.lastStatus,
+			"工作已完成，详情请在 herdr 中查看。",
+			completionMessageID(st, kindMainDone),
+		)}
+
+	case RoleShell:
+		if st.policy != PolicyAll {
+			return nil
+		}
+		return []notificationCandidate{e.buildCandidate(
+			st,
+			kindShellDone,
+			st.lastStatus,
+			"终端已正常退出。",
+			lifecycleMessageID(st, kindShellDone),
+		)}
+	}
+	return nil
+}
+
+func (e *Engine) handleLostLocked(event *hc.Event, now time.Time) []notificationCandidate {
+	st := e.ensureTrackedLocked(event.Terminal, now)
+	if st == nil {
+		return nil
+	}
+	st.lastActivityAt = now
+	st.clearStuckForActivity()
+	if st.terminated {
+		return nil
+	}
+
+	st.endCycle(now)
+	st.cycleEligible = false
+	st.terminated = true
+	st.currentStatus = nil
+	st.observedState = "terminated"
+	st.cooldowns = make(map[string]time.Time)
+	if strings.EqualFold(strings.TrimSpace(stringValue(event.Data.Reason)), "killed") {
+		return nil
+	}
+	if !policyAllowsUrgentExit(st.role, st.policy) {
+		return nil
+	}
+	return []notificationCandidate{e.buildCandidate(
+		st,
+		kindLost,
+		st.lastStatus,
+		"终端连接已丢失，详情请在 herdr 中查看。",
+		lifecycleMessageID(st, kindLost),
+	)}
+}
+
+func (e *Engine) handleRemovedLocked(event *hc.Event) {
+	if event.Terminal == "" {
+		return
+	}
+	delete(e.terminals, event.Terminal)
+}
+
+func (e *Engine) touchLocked(key string, now time.Time) {
+	st := e.ensureTrackedLocked(key, now)
+	if st == nil {
+		return
+	}
+	st.lastActivityAt = now
+	st.clearStuckForActivity()
+}
+
+func (e *Engine) checkStuckLocked(now time.Time) []notificationCandidate {
+	if e.stuckTimeout <= 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(e.terminals))
+	for key := range e.terminals {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	var candidates []notificationCandidate
+	for _, key := range keys {
+		st := e.terminals[key]
+		if st == nil || st.terminated || st.role != RoleSubagent {
+			continue
+		}
+		if !policyAllowsStuck(st.role, st.policy) {
+			continue
+		}
+		if st.currentStatus != nil && normalizeState(st.currentStatus.State) != "working" {
+			continue
+		}
+		if now.Sub(st.lastActivityAt) < e.stuckTimeout {
+			continue
+		}
+
+		statusObs := statusFingerprint(st.currentStatus)
+		stuckObs := statusObs + "|stuck"
+		if e.cooldownActive(st, stuckObs, now) {
+			e.logger.Debug("stuck reminder suppressed by cooldown",
+				"terminal", st.key,
+				"state", statusObs,
+			)
+			continue
+		}
+		e.setCooldown(st, stuckObs, now)
+		st.stuckActive = true
+		st.stuckFingerprint = cooldownKey(st.role, stuckObs)
+		st.stuckLastNotified = now
+
+		candidates = append(candidates, e.buildCandidate(
+			st,
+			kindStuck,
+			preferredStatus(st),
+			stuckFallback(e.stuckTimeout),
+			fmt.Sprintf("%s:%d:%s:%s:%d",
+				st.key,
+				st.lifecycle,
+				kindStuck,
+				stuckObs,
+				now.UnixNano(),
+			),
+		))
+	}
+	return candidates
+}
+
+func (e *Engine) ensureTrackedLocked(key string, now time.Time) *trackedTerminal {
+	if key == "" || !e.includeAddress(key) {
+		return nil
+	}
+	if st := e.terminals[key]; st != nil {
+		return st
+	}
+	machine, remote := e.machineFor(key)
+	st := &trackedTerminal{
+		key:            key,
+		machine:        machine,
+		remote:         remote,
+		lastActivityAt: now,
+		lifecycle:      1,
+		synthetic:      true,
+		observedState:  "none",
+		role:           RoleShell,
+		policy:         PolicyDefault,
+		cooldowns:      make(map[string]time.Time),
+	}
+	e.terminals[key] = st
+	return st
+}
+
+func (e *Engine) newTerminalState(record hc.Terminal, now time.Time) *trackedTerminal {
+	machine, remote := e.machineFor(record.Address)
+	labels := cloneLabels(record.Labels)
+	st := &trackedTerminal{
+		key:            record.Address,
+		machine:        machine,
+		remote:         remote,
+		parent:         normalizeParent(record.Parent),
+		labels:         labels,
+		title:          record.Title,
+		cwd:            record.Cwd,
+		name:           stringValue(record.Name),
+		turn:           record.Turn,
+		reported:       record.Reported,
+		knownAgent:     record.Reported || len(record.Records) > 0 || record.Status != nil || isAgentLabel(labels),
+		lastActivityAt: now,
+		lifecycle:      1,
+		terminated:     record.State != "" && !record.IsLive(),
+		observedState:  "none",
+		cooldowns:      make(map[string]time.Time),
+	}
+	st.role = computeRole(st)
+	st.policy = e.parsePolicy(st.labels, st.key)
+	return st
+}
+
+func (e *Engine) includeAddress(address string) bool {
+	if address == "" {
+		return false
+	}
+	machine, remote := e.machineFor(address)
+	if e.scope == config.ScopeLocal {
+		return !remote
+	}
+	normalized := normalizeMachine(machine)
+	if _, denied := e.denyMachines[normalized]; denied {
+		return false
+	}
+	if len(e.allowMachines) > 0 {
+		if _, allowed := e.allowMachines[normalized]; !allowed {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) machineFor(address string) (machine string, remote bool) {
+	if slash := strings.Index(address, "/"); slash >= 0 {
+		prefix := strings.TrimSpace(address[:slash])
+		if prefix == "" {
+			prefix = UnknownHost
+		}
+		return prefix, true
+	}
+	if strings.TrimSpace(e.localHost) == "" {
+		return UnknownHost, false
+	}
+	return e.localHost, false
+}
+
+func normalizeMachineSet(values []string) map[string]struct{} {
+	out := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		value = normalizeMachine(value)
+		if value != "" {
+			out[value] = struct{}{}
+		}
+	}
+	return out
+}
+
+func normalizeMachine(value string) string {
+	return strings.ToLower(strings.TrimSpace(value))
+}
+
+func computeRole(st *trackedTerminal) Role {
+	if isTruthyLabel(st.labels[LabelSubagent]) || st.parent != "" {
+		return RoleSubagent
+	}
+	if st.knownAgent || st.currentStatus != nil {
+		return RoleMain
+	}
+	return RoleShell
+}
+
+func isAgentLabel(labels map[string]string) bool {
+	return isTruthyLabel(labels[LabelAgent])
+}
+
+func isTruthyLabel(value string) bool {
+	return strings.EqualFold(strings.TrimSpace(value), "true")
+}
+
+func (e *Engine) parsePolicy(labels map[string]string, terminal string) NoticePolicy {
+	raw, ok := labels[LabelNotice]
+	if !ok || strings.TrimSpace(raw) == "" {
+		return PolicyDefault
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(PolicyMute):
+		return PolicyMute
+	case string(PolicyStuckOnly):
+		return PolicyStuckOnly
+	case string(PolicyAll):
+		return PolicyAll
+	default:
+		e.logger.Warn("invalid herdr.notice label; using default policy",
+			"terminal", terminal,
+			"value", raw,
+		)
+		return PolicyDefault
+	}
+}
+
+func policyAllowsImmediate(role Role, policy NoticePolicy) bool {
+	if policy == PolicyMute || policy == PolicyStuckOnly {
+		return false
+	}
+	return role == RoleMain || role == RoleSubagent
+}
+
+func policyAllowsUrgentExit(role Role, policy NoticePolicy) bool {
+	if policy == PolicyMute || policy == PolicyStuckOnly {
+		return false
+	}
+	if role == RoleShell {
+		return policy == PolicyAll
+	}
+	return role == RoleMain || role == RoleSubagent
+}
+
+func policyAllowsCompletion(role Role, policy NoticePolicy) bool {
+	return role == RoleMain && (policy == PolicyDefault || policy == PolicyAll)
+}
+
+func policyAllowsStuck(role Role, policy NoticePolicy) bool {
+	return role == RoleSubagent && policy != PolicyMute
+}
+
+func classifyExit(reason string, exitCode *int, signal *int) (killed, abnormal, normal bool) {
+	reason = strings.ToLower(strings.TrimSpace(reason))
+	if reason == "killed" {
+		return true, false, false
+	}
+	if exitCode != nil {
+		if *exitCode != 0 {
+			return false, true, false
+		}
+		return false, false, true
+	}
+	switch {
+	case signal != nil,
+		reason == "signaled",
+		reason == "holder_lost",
+		reason == "server_stop",
+		reason == "host_shutdown",
+		reason == "stopped_by_restart":
+		return false, true, false
+	default:
+		return false, false, true
+	}
+}
+
+func statusFingerprint(status *hc.Status) string {
+	if status == nil {
+		return "none"
+	}
+	state := normalizeState(status.State)
+	if state == "" {
+		return "unknown"
+	}
+	if state == "blocked" {
+		kind := blockedKind(status)
+		if kind == "" {
+			kind = "unknown"
+		}
+		return "blocked:" + kind
+	}
+	return state
+}
+
+func normalizeState(state string) string {
+	return strings.ToLower(strings.TrimSpace(state))
+}
+
+func (st *trackedTerminal) startCycle(now time.Time) {
+	start := now
+	st.workingSince = &start
+	st.cycleActive = true
+	st.cycleEligible = true
+	st.cycleEndedAt = time.Time{}
+	st.alreadyNotifiedDone = false
+}
+
+func (st *trackedTerminal) endCycle(now time.Time) {
+	if !st.cycleActive {
+		return
+	}
+	st.cycleActive = false
+	st.cycleEndedAt = now
+}
+
+func (st *trackedTerminal) cycleDuration() (time.Duration, bool) {
+	if st.workingSince == nil {
+		return 0, false
+	}
+	if st.cycleEndedAt.IsZero() {
+		return 0, false
+	}
+	return st.cycleEndedAt.Sub(*st.workingSince), true
+}
+
+func cooldownKey(role Role, observed string) string {
+	return string(role) + "|" + observed
+}
+
+func (e *Engine) cooldownActive(st *trackedTerminal, observed string, now time.Time) bool {
+	if e.stuckCooldown <= 0 {
+		return false
+	}
+	until, ok := st.cooldowns[cooldownKey(st.role, observed)]
+	return ok && now.Before(until)
+}
+
+func (e *Engine) setCooldown(st *trackedTerminal, observed string, now time.Time) {
+	if e.stuckCooldown <= 0 {
+		return
+	}
+	if st.cooldowns == nil {
+		st.cooldowns = make(map[string]time.Time)
+	}
+	st.cooldowns[cooldownKey(st.role, observed)] = now.Add(e.stuckCooldown)
+}
+
+func (st *trackedTerminal) deleteCooldownForObserved(role Role, observed string) {
+	if st.cooldowns == nil || observed == "" || observed == "none" {
+		return
+	}
+	delete(st.cooldowns, cooldownKey(role, observed))
+	delete(st.cooldowns, cooldownKey(role, observed+"|stuck"))
+}
+
+func (st *trackedTerminal) clearStuckForActivity() {
+	if st.cooldowns != nil {
+		if st.stuckFingerprint != "" {
+			delete(st.cooldowns, st.stuckFingerprint)
+		}
+		delete(st.cooldowns, cooldownKey(st.role, statusFingerprint(st.currentStatus)+"|stuck"))
+	}
+	st.stuckActive = false
+	st.stuckFingerprint = ""
+	st.stuckLastNotified = time.Time{}
+}
+
+func pruneCooldowns(cooldowns map[string]time.Time, now time.Time) map[string]time.Time {
+	out := make(map[string]time.Time)
+	for key, until := range cooldowns {
+		if until.After(now) {
+			out[key] = until
+		}
+	}
+	return out
+}
+
+func preferredStatus(st *trackedTerminal) *hc.Status {
+	if st.currentStatus != nil {
+		return st.currentStatus
+	}
+	return st.lastStatus
+}
+
+func completionMessageID(st *trackedTerminal, kind notificationKind) string {
+	var start int64
+	if st.workingSince != nil {
+		start = st.workingSince.UnixNano()
+	}
+	return fmt.Sprintf("%s:%d:%s:%d", st.key, st.lifecycle, kind, start)
+}
+
+func statusMessageID(st *trackedTerminal, kind notificationKind, observed string) string {
+	return fmt.Sprintf("%s:%d:%s:%s", st.key, st.lifecycle, kind, observed)
+}
+
+func lifecycleMessageID(st *trackedTerminal, kind notificationKind) string {
+	return fmt.Sprintf("%s:%d:%s", st.key, st.lifecycle, kind)
+}
+
+func cloneStatus(status *hc.Status) *hc.Status {
+	if status == nil {
+		return nil
+	}
+	out := *status
+	if status.Kind != nil {
+		value := *status.Kind
+		out.Kind = &value
+	}
+	if status.Progress != nil {
+		value := *status.Progress
+		out.Progress = &value
+	}
+	return &out
+}
+
+func cloneLabels(labels map[string]string) map[string]string {
+	if labels == nil {
+		return nil
+	}
+	out := make(map[string]string, len(labels))
+	for key, value := range labels {
+		out[key] = value
+	}
+	return out
+}
+
+func cloneTime(value *time.Time) *time.Time {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
+}
+
+func normalizeParent(parent *string) string {
+	if parent == nil {
+		return ""
+	}
+	return strings.TrimSpace(*parent)
+}
+
+func stringValue(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}

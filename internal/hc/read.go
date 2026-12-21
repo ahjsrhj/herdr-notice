@@ -1,0 +1,202 @@
+package hc
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+)
+
+const (
+	DefaultReadLines       = 15
+	DefaultReadTimeout     = 2 * time.Second
+	DefaultSummaryMaxLines = 3
+	DefaultSummaryMaxChars = 280
+)
+
+type ReadOptions struct {
+	Timeout        time.Duration
+	MaxLines       int
+	MaxChars       int
+	CommandContext func(ctx context.Context, name string, args ...string) *exec.Cmd
+}
+
+// ReadScreenSummary runs `hc read <addr> --lines N` with a default 2 second
+// timeout, strips terminal escapes, and returns the last few useful lines.
+func ReadScreenSummary(ctx context.Context, hcBin, addr string, lines int) (string, error) {
+	return ReadScreenSummaryWithOptions(ctx, hcBin, addr, lines, ReadOptions{})
+}
+
+func ReadScreenSummaryWithOptions(ctx context.Context, hcBin, addr string, lines int, opts ReadOptions) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if hcBin == "" {
+		hcBin = "hc"
+	}
+	if lines <= 0 {
+		lines = DefaultReadLines
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = DefaultReadTimeout
+	}
+	maxLines := opts.MaxLines
+	if maxLines <= 0 {
+		maxLines = DefaultSummaryMaxLines
+	}
+	maxChars := opts.MaxChars
+	if maxChars <= 0 {
+		maxChars = DefaultSummaryMaxChars
+	}
+	commandContext := opts.CommandContext
+	if commandContext == nil {
+		commandContext = exec.CommandContext
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := commandContext(readCtx, hcBin, "read", addr, "--lines", strconv.Itoa(lines))
+	cmd.WaitDelay = 250 * time.Millisecond
+	stdout := &tailBuffer{limit: 1 << 20}
+	stderr := &tailBuffer{limit: 64 << 10}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	if err := cmd.Run(); err != nil {
+		if readCtx.Err() != nil {
+			return "", fmt.Errorf("hc read %q: %w", addr, readCtx.Err())
+		}
+		detail := sanitizeErrorText(stderr.String())
+		if detail != "" {
+			return "", fmt.Errorf("hc read %q: %w: %s", addr, err, detail)
+		}
+		return "", fmt.Errorf("hc read %q: %w", addr, err)
+	}
+
+	return SummarizeScreen(StripANSI(stdout.String()), maxLines, maxChars), nil
+}
+
+// SummarizeScreen normalizes a terminal screen capture into at most maxLines
+// non-empty lines and truncates by Unicode rune to maxChars.
+func SummarizeScreen(text string, maxLines, maxChars int) string {
+	if maxLines <= 0 {
+		maxLines = DefaultSummaryMaxLines
+	}
+	if maxLines > 3 {
+		maxLines = 3
+	}
+	if maxChars <= 0 {
+		maxChars = DefaultSummaryMaxChars
+	}
+
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	rawLines := strings.Split(text, "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		line = collapseWhitespace(line)
+		if line == "" {
+			continue
+		}
+		lines = append(lines, line)
+	}
+
+	for len(lines) > 1 && isPromptLine(lines[len(lines)-1]) {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) == 1 && isPromptLine(lines[0]) {
+		return ""
+	}
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+
+	summary := strings.Join(lines, "\n")
+	runes := []rune(summary)
+	if len(runes) <= maxChars {
+		return summary
+	}
+	if maxChars == 1 {
+		return "…"
+	}
+	return "…" + string(runes[len(runes)-(maxChars-1):])
+}
+
+func collapseWhitespace(s string) string {
+	var out strings.Builder
+	out.Grow(len(s))
+	inSpace := false
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			if !inSpace {
+				out.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		out.WriteRune(r)
+		inSpace = false
+	}
+	return strings.TrimSpace(out.String())
+}
+
+func isPromptLine(line string) bool {
+	s := strings.TrimSpace(line)
+	if s == "" {
+		return false
+	}
+	switch s {
+	case "$", "#", "%", ">", "❯", "➜":
+		return true
+	}
+	if strings.ContainsAny(s, "❯➜") && len([]rune(s)) <= 3 {
+		return true
+	}
+	if strings.Contains(s, "@") && strings.Contains(s, ":") {
+		last := s[len(s)-1]
+		if last == '#' || last == '$' || last == '%' {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeErrorText(s string) string {
+	s = StripANSI(s)
+	s = collapseWhitespace(s)
+	runes := []rune(s)
+	if len(runes) > 240 {
+		s = string(runes[:240]) + "…"
+	}
+	return s
+}
+
+type tailBuffer struct {
+	buf   []byte
+	limit int
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		return len(p), nil
+	}
+	if len(p) >= b.limit {
+		b.buf = append(b.buf[:0], p[len(p)-b.limit:]...)
+		return len(p), nil
+	}
+	if len(b.buf)+len(p) > b.limit {
+		drop := len(b.buf) + len(p) - b.limit
+		b.buf = append(b.buf[:0], b.buf[drop:]...)
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	return string(b.buf)
+}

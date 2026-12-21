@@ -1,0 +1,187 @@
+# herdr-notice
+
+`herdr-notice` 是一个零 CGO 的单二进制守护进程：监听 `hc events --json`，按规则判断主 Agent、子 Agent 与普通 Shell 的状态，将重要变化通过 Bark 推送到 iPhone，并自动镜像到 Apple Watch。
+
+## 特性
+
+- 主 Agent 完成、阻塞、出错、异常退出与失联通知。
+- 子 Agent 异常、阻塞与静默卡住兜底；子 Agent 正常结束保持静默。
+- 默认 `local` 多机防重：每台机器只负责本机终端，避免中心机与逐机实例重复通知。
+- 支持 `herdr.notice` 标签覆盖：`mute`、`stuck-only`、`all`。
+- 首帧快照、重连快照与心跳不会补发历史通知。
+- 有界发送队列、多 Bark endpoint、指数退避与独立重试；日志与错误不输出 Bark Key。
+- Linux systemd user、macOS LaunchAgent、Windows 任务计划程序统一管理。
+
+运行前请先安装并配置好 `hc` / `herdr-core`；`herdr-notice` 不负责部署它们。
+
+## 安装与更新
+
+下面两条命令同时用于首次安装和后续更新。
+
+### Linux / macOS 一行安装/更新
+
+```sh
+curl -fsSL https://github.com/ahjsrhj/herdr-notice/releases/latest/download/install.sh | sh
+```
+
+### Windows 一行安装/更新
+
+```powershell
+powershell -c "irm https://github.com/ahjsrhj/herdr-notice/releases/latest/download/install.ps1 | iex"
+```
+
+安装脚本会通过 GitHub API 的 `releases/latest` 解析最新版本，并与已安装的 `herdr-notice version` 比较：
+
+- 已是相同版本时打印最新版本并跳过下载。
+- 有新版本时下载对应平台二进制，使用 Release 中的 `checksums.txt` 校验 SHA-256，再原子替换。
+- 首次安装且配置文件不存在时自动进入交互式 `herdr-notice init`；Linux / macOS 会从 `/dev/tty` 读取交互输入。
+- 已有配置时保留配置，不重跑初始化，并自动尝试重启正在运行的守护进程；自动重启失败时会给出 `herdr-notice service restart` 提示。
+- Linux / macOS 默认安装到 `~/.local/bin/herdr-notice`；Windows 默认安装到 `%LOCALAPPDATA%\herdr-notice\herdr-notice.exe`。
+
+重复执行上面的安装命令即可检测并升级到最新版本。
+
+### 强制重装与指定版本
+
+Linux / macOS：
+
+```sh
+curl -fsSL https://github.com/ahjsrhj/herdr-notice/releases/latest/download/install.sh | sh -s -- --force
+curl -fsSL https://github.com/ahjsrhj/herdr-notice/releases/latest/download/install.sh | sh -s -- --version v0.1.0
+```
+
+Windows PowerShell：
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/ahjsrhj/herdr-notice/releases/latest/download/install.ps1))) -Force
+& ([scriptblock]::Create((irm https://github.com/ahjsrhj/herdr-notice/releases/latest/download/install.ps1))) -Version v0.1.0
+```
+
+两套脚本也支持环境变量 `HERDR_NOTICE_VERSION`、`HERDR_NOTICE_FORCE=1` 与 `HERDR_NOTICE_NO_INIT=1`。Linux / macOS 可使用 `--no-init`，Windows 可使用 `-NoInit`，用于跳过首次安装向导。
+
+### 本地构建与安装
+
+Linux / macOS：
+
+```sh
+go test ./...
+go build -trimpath -o herdr-notice ./cmd/herdr-notice
+install -m 0755 herdr-notice ~/.local/bin/herdr-notice
+~/.local/bin/herdr-notice init
+```
+
+Windows PowerShell：
+
+```powershell
+go build -trimpath -o herdr-notice.exe .\cmd\herdr-notice
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\herdr-notice" | Out-Null
+Copy-Item .\herdr-notice.exe "$env:LOCALAPPDATA\herdr-notice\herdr-notice.exe" -Force
+& "$env:LOCALAPPDATA\herdr-notice\herdr-notice.exe" init
+```
+
+构建全部六个发布目标（`linux`、`darwin`、`windows` 的 `amd64`/`arm64`）并生成校验文件：
+
+```sh
+./scripts/build-all.sh
+```
+
+产物位于 `dist/`，校验文件为 `dist/checksums.txt`。脚本使用 `CGO_ENABLED=0`，并通过 ldflags 注入 `main.version`、`main.commit`、`main.buildDate`。
+
+## 初始化
+
+```sh
+herdr-notice init
+```
+
+交互式向导依次执行：
+
+1. 选择 Bark 服务器：官方 `https://api.day.app`（默认）或自建服务器。
+2. 输入 Bark API Key。也可以直接粘贴完整 Bark URL，程序会自动拆分服务器、路径前缀与 Key；空值会重新提示。
+3. 确认本机设备名（默认 hostname，直接回车沿用）。
+4. 选择多机范围：`local`（默认，推荐，多机不重复）或 `all`。
+5. 设置子 Agent 静默卡住超时分钟数（默认 `10`，填 `0` 关闭）。
+6. 原子写入配置文件。
+7. 询问是否立即发送测试通知验证手机和手表（默认 `Y`）。
+8. 询问是否立即安装并启动开机自启守护进程（默认 `Y`）；Linux 会提示 `loginctl enable-linger`。
+
+非交互式示例（适合脚本）：
+
+```sh
+herdr-notice init --non-interactive \
+  --bark-key "$BARK_KEY" \
+  --bark-server "https://api.day.app" \
+  --machine-name "$(hostname)" \
+  --scope local \
+  --stuck-timeout 10 \
+  --send-test=false \
+  --install-service=false
+```
+
+`--bark-key` 也接受完整 Bark URL；`--send-test=true` 会立即验证推送，`--install-service=true` 会安装并启动守护进程。
+
+## 配置路径
+
+- Linux / macOS：`~/.config/herdr-notice/config.toml`
+- Windows：`%APPDATA%\herdr-notice\config.toml`
+- Windows 兼容读取：主路径不存在时检查 `%USERPROFILE%\.config\herdr-notice\config.toml`
+
+读取优先级为 `--config` > `HERDR_NOTICE_CONFIG` > 平台主路径（Windows 再回退兼容路径）。`init` 始终写入平台主路径（或显式 `--config` / 环境变量指定的位置）。配置以 `0600` 权限原子写入；完整示例见 `configs/config.example.toml`。
+
+## 核心规则
+
+### 角色与通知
+
+- **主 Agent**：`working -> done` 或 `working -> idle` 且工作周期达到 `min_working_seconds`（默认 15 秒）时发送 `active`；进入 `blocked`、`error`、异常退出或 `lost` 时发送 `timeSensitive`；正常退出和 `reason=killed` 不通知。
+- **子 Agent**：`done`、`idle`、正常退出与 `reason=killed` 永不通知；`blocked`、`error`、异常退出与 `lost` 发送 `timeSensitive`。连续无活动超过 `subagent_stuck_timeout_minutes`（默认 10，`0` 关闭）时触发静默卡住兜底，并按冷却时间避免刷屏。
+- **普通 Shell**：默认静默，不凭空推断 blocked/error。
+- 角色判定顺序：`herdr.subagent=true` 或存在 `parent` 为子 Agent；无 `parent` 且曾持有 Agent status 为主 Agent；其余为普通 Shell。
+
+### 多机防重
+
+- `scope = "local"` 是默认值。每台机器各运行一个实例，只处理不含 `/` 的本机终端，不处理 `box/t7` 这样的远端镜像。
+- `scope = "all"` 只应在一台中心机运行，用于监听所有挂载机器。`machines.allow` 为空表示不限制，`machines.deny` 始终优先。
+- 不要在同一组机器上同时启用中心 `all` 和逐机 `local`，否则会重复通知。
+
+### `herdr.notice` 标签覆盖
+
+- `mute`：抑制该终端全部通知，包括卡住兜底。
+- `stuck-only`：只允许子 Agent 静默卡住通知。
+- `all`：普通 Shell 的显式通知开关；正常结束且退出码为 0 发 `active`，异常退出或 `lost` 发 `timeSensitive`。
+
+`all` 不会突破硬约束：子 Agent 的 `done`、`idle`、正常退出和 `reason=killed` 仍然不通知。
+
+### 摘要与可靠性
+
+正文优先级为 `status.msg` → `status.title` → `hc read <terminal> --lines 15`（2 秒超时）→ 固定降级文本。通知通过有界队列发送，支持多 endpoint 独立重试；进程退出时会在宽限期内尽量排空队列。Bark Key 不会出现在日志、错误或 `status` 输出中。
+
+## 命令
+
+```text
+herdr-notice run [--config PATH] [--verbose]
+herdr-notice init [--config PATH] [--non-interactive] [选项]
+herdr-notice test [--config PATH] [--kind done|stuck|all]
+herdr-notice status [--config PATH] [--json]
+herdr-notice service <install|uninstall|start|stop|restart|status> [--config PATH]
+herdr-notice version
+```
+
+- `run`：前台运行，监听 `SIGINT` / `SIGTERM`，收到信号后停止接入并排空通知队列。
+- `test`：同步发送测试推送；默认发送一条主 Agent 完成和一条子 Agent 卡住通知。
+- `status`：显示配置路径、设备名、scope、脱敏 Bark endpoint、守护进程状态；`hc` 可达时展示经引擎识别后的终端、角色和生效策略。
+- `service`：安装、卸载、启动、停止、重启或查看守护进程。`uninstall` 不会删除二进制和配置。
+- `version` / `--version`：显示版本、commit、buildDate 与 `os/arch`。
+
+Linux 无登录会话也需要运行时，请执行：
+
+```sh
+loginctl enable-linger "$USER"
+```
+
+守护进程管理示例：
+
+```sh
+herdr-notice service install
+herdr-notice service status
+herdr-notice service restart
+herdr-notice service stop
+herdr-notice service uninstall
+```
