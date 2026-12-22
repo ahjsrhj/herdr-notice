@@ -34,6 +34,9 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.MinWorkingSeconds != 15 || cfg.SubagentStuckTimeoutMinutes != 10 || cfg.StuckCooldownSeconds != 300 {
 		t.Fatalf("unexpected rule defaults: %+v", cfg)
 	}
+	if cfg.BlockedAuthConfirmationSeconds != 10 {
+		t.Fatalf("BlockedAuthConfirmationSeconds = %d, want 10", cfg.BlockedAuthConfirmationSeconds)
+	}
 	if !cfg.SuppressMainDoneWithActiveSubagents {
 		t.Fatal("SuppressMainDoneWithActiveSubagents = false, want true")
 	}
@@ -74,6 +77,9 @@ func TestExampleConfigLoads(t *testing.T) {
 	}
 	if cfg.SchemaVersion != 1 || cfg.Scope != ScopeLocal {
 		t.Fatalf("unexpected example config: %+v", cfg)
+	}
+	if cfg.BlockedAuthConfirmationSeconds != 10 {
+		t.Fatalf("example blocked_auth_confirmation_seconds = %d, want 10", cfg.BlockedAuthConfirmationSeconds)
 	}
 	if !cfg.SuppressMainDoneWithActiveSubagents {
 		t.Fatal("example suppress_main_done_with_active_subagents = false, want true")
@@ -136,6 +142,25 @@ enabled = true
 	}
 	if !cfg.SuppressMainDoneWithActiveSubagents {
 		t.Fatal("legacy config missing suppress_main_done_with_active_subagents loaded false, want true")
+	}
+	if cfg.BlockedAuthConfirmationSeconds != 10 {
+		t.Fatalf("legacy config missing blocked_auth_confirmation_seconds loaded %d, want 10", cfg.BlockedAuthConfirmationSeconds)
+	}
+}
+
+func TestLoadBlockedAuthConfirmationExplicitZero(t *testing.T) {
+	cfg := validConfig()
+	cfg.BlockedAuthConfirmationSeconds = 0
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if got.BlockedAuthConfirmationSeconds != 0 {
+		t.Fatalf("blocked_auth_confirmation_seconds = %d, want explicit 0", got.BlockedAuthConfirmationSeconds)
 	}
 }
 
@@ -366,6 +391,7 @@ func TestValidateInvalidCases(t *testing.T) {
 		{name: "negative working", mutate: func(c *Config) { c.MinWorkingSeconds = -1 }, wantPath: "min_working_seconds"},
 		{name: "negative stuck timeout", mutate: func(c *Config) { c.SubagentStuckTimeoutMinutes = -1 }, wantPath: "subagent_stuck_timeout_minutes"},
 		{name: "negative cooldown", mutate: func(c *Config) { c.StuckCooldownSeconds = -1 }, wantPath: "stuck_cooldown_seconds"},
+		{name: "negative auth confirmation", mutate: func(c *Config) { c.BlockedAuthConfirmationSeconds = -1 }, wantPath: "blocked_auth_confirmation_seconds"},
 		{name: "empty hc binary", mutate: func(c *Config) { c.HC.Binary = "" }, wantPath: "hc.binary"},
 		{name: "zero heartbeat", mutate: func(c *Config) { c.HC.HeartbeatTimeoutSeconds = 0 }, wantPath: "hc.heartbeat_timeout_seconds"},
 		{name: "negative reconnect initial", mutate: func(c *Config) { c.HC.ReconnectInitialSeconds = -1 }, wantPath: "hc.reconnect_initial_seconds"},

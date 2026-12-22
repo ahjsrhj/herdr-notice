@@ -130,11 +130,13 @@ herdr-notice init --non-interactive \
 
 ### 角色与通知
 
-- **主 Agent**：`working -> done` 或 `working -> idle` 且工作周期达到 `min_working_seconds`（默认 15 秒）时发送 `active`；进入 `blocked`、`error`、异常退出或 `lost` 时发送 `timeSensitive`；正常退出和 `reason=killed` 不通知。
-- **委托中的主 Agent**：`suppress_main_done_with_active_subagents = true`（默认）时，只要仍有运行/未停止的子 Agent（含多级后代），主 Agent 的停止与正常完成补报会暂缓通知；待后代全部停止后，下一次停止才发送最终完成通知，并按首次委托开始计算总耗时。主 Agent 的 `blocked`、`error`、异常退出和 `lost` 仍立即通知。
-- **子 Agent**：`done`、`idle`、正常退出与 `reason=killed` 永不通知；`blocked`、`error`、异常退出与 `lost` 发送 `timeSensitive`。连续无活动超过 `subagent_stuck_timeout_minutes`（默认 10，`0` 关闭）时触发静默卡住兜底，并按冷却时间避免刷屏。
+- **主 Agent**：`working -> done` 或 `working -> idle` 且工作周期达到 `min_working_seconds`（默认 15 秒）时发送 `active`；进入非 auth 的 `blocked`、`error`、异常退出或 `lost` 时发送 `timeSensitive`；`blocked/auth` 默认先等待 10 秒确认窗口；正常退出和 `reason=killed` 不通知。
+- **委托中的主 Agent**：`suppress_main_done_with_active_subagents = true`（默认）时，只要仍有运行/未停止的子 Agent（含多级后代），主 Agent 的停止与正常完成补报会暂缓通知；待后代全部停止后，下一次停止才发送最终完成通知，并按首次委托开始计算总耗时。主 Agent 的非 auth `blocked`、`error`、异常退出和 `lost` 仍立即通知。
+- **子 Agent**：`done`、`idle`、正常退出与 `reason=killed` 永不通知；非 auth 的 `blocked`、`error`、异常退出与 `lost` 发送 `timeSensitive`；`blocked/auth` 默认等待 10 秒确认窗口。连续无活动超过 `subagent_stuck_timeout_minutes`（默认 10，`0` 关闭）时触发静默卡住兜底，并按冷却时间避免刷屏。
 - **普通 Shell**：默认静默，不凭空推断 blocked/error。
 - 角色判定顺序：`herdr.subagent=true` 或存在 `parent` 为子 Agent；无 `parent` 且曾持有 Agent status 为主 Agent；其余为普通 Shell。
+
+`blocked_auth_confirmation_seconds` 控制 `blocked/auth` 的确认窗口，默认 `10`，设为 `0` 表示立即通知。窗口内状态恢复、切换为其他 blocked 原因、终端退出/移除，或同步快照不再显示 `blocked/auth` 时会取消待发通知；重复的同一状态不会重置计时器。其他 blocked 类型不受该配置影响。
 
 ### 多机防重
 

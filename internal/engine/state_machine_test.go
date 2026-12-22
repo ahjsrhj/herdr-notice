@@ -227,6 +227,7 @@ func TestMainCompletionAndWorkingThreshold(t *testing.T) {
 func TestMainUrgentTransitions(t *testing.T) {
 	t.Run("blocked error and kind transitions", func(t *testing.T) {
 		cfg := testConfig()
+		cfg.BlockedAuthConfirmationSeconds = 0
 		notifier := newFakeNotifier()
 		engine := mustNewEngine(t, cfg, Options{Notifier: notifier})
 		mustHandle(t, engine, snapshotMessage(mainWorkingTerminal("t1")))
@@ -432,6 +433,7 @@ func TestSubagentRules(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := testConfig()
+			cfg.BlockedAuthConfirmationSeconds = 0
 			notifier := newFakeNotifier()
 			clock := newFakeClock(testBaseTime)
 			engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})

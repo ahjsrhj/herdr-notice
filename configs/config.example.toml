@@ -9,6 +9,8 @@ scope = "local"
 min_working_seconds = 15
 subagent_stuck_timeout_minutes = 10
 stuck_cooldown_seconds = 300
+# blocked/auth 需持续该确认窗口后才通知；0 表示立即通知。
+blocked_auth_confirmation_seconds = 10
 # 主 Agent 停止时若仍有运行中的子 Agent（含多级后代），暂缓完成通知。
 suppress_main_done_with_active_subagents = true
 

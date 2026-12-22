@@ -29,6 +29,7 @@ type Config struct {
 	MinWorkingSeconds                   int                `toml:"min_working_seconds"`
 	SubagentStuckTimeoutMinutes         int                `toml:"subagent_stuck_timeout_minutes"`
 	StuckCooldownSeconds                int                `toml:"stuck_cooldown_seconds"`
+	BlockedAuthConfirmationSeconds      int                `toml:"blocked_auth_confirmation_seconds"`
 	SuppressMainDoneWithActiveSubagents bool               `toml:"suppress_main_done_with_active_subagents"`
 	Machines                            MachinesConfig     `toml:"machines"`
 	HC                                  HCConfig           `toml:"hc"`
@@ -124,6 +125,7 @@ func DefaultConfig() Config {
 		MinWorkingSeconds:                   15,
 		SubagentStuckTimeoutMinutes:         10,
 		StuckCooldownSeconds:                300,
+		BlockedAuthConfirmationSeconds:      10,
 		SuppressMainDoneWithActiveSubagents: true,
 		Machines: MachinesConfig{
 			Allow: []string{},
@@ -176,7 +178,10 @@ func Load(path string) (Config, error) {
 }
 
 func decode(data []byte) (Config, error) {
-	cfg := Config{SuppressMainDoneWithActiveSubagents: true}
+	cfg := Config{
+		SuppressMainDoneWithActiveSubagents: true,
+		BlockedAuthConfirmationSeconds:      DefaultConfig().BlockedAuthConfirmationSeconds,
+	}
 	md, err := toml.NewDecoder(bytes.NewReader(data)).Decode(&cfg)
 	if err != nil {
 		return Config{}, fmt.Errorf("config: decode TOML: %w", err)
@@ -271,6 +276,9 @@ func (c Config) Validate() error {
 	}
 	if c.StuckCooldownSeconds < 0 {
 		add("stuck_cooldown_seconds", "must not be negative")
+	}
+	if c.BlockedAuthConfirmationSeconds < 0 {
+		add("blocked_auth_confirmation_seconds", "must not be negative")
 	}
 	if containsControl(c.MachineName) {
 		add("machine_name", "must not contain control characters")

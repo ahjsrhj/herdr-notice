@@ -215,7 +215,8 @@ hc events --json
 | --- | --- | --- |
 | `working -> done` | 同一工作周期持续达到最短阈值，默认 15 秒 | 立即发 `active` |
 | `working -> idle` | 同一工作周期持续达到最短阈值，默认 15 秒 | 立即发 `active` |
-| 进入 `blocked` | 包括 permission、question、auth | 立即发 `timeSensitive` |
+| 进入 `blocked` | permission、question、未知 kind | 立即发 `timeSensitive` |
+| 进入 `blocked/auth` | 默认持续 10 秒确认窗口后仍为 auth | 发 `timeSensitive` |
 | 进入 `error` | 任意 error | 立即发 `timeSensitive` |
 | 异常退出 | `reason != "killed"` 且 `exit_code != 0` | 立即发 `timeSensitive` |
 | `lost` | 主 agent 尚未终止 | 立即发 `timeSensitive` |
@@ -223,6 +224,8 @@ hc events --json
 | 被 `hc kill` | `reason = "killed"` | 不按异常退出通知 |
 
 最短阈值由 `min_working_seconds` 控制，默认 15，允许设为 0。`working_since` 在首次进入 `working` 时设置；清空 status、`turn`、`title`、`labels` 和心跳都不能重置它。只有离开工作周期并再次进入 `working` 才创建新的工作周期。
+
+`blocked/auth` 的确认窗口由 `blocked_auth_confirmation_seconds` 控制，默认 10 秒，允许设为 0 表示立即通知。进入 auth 后先挂起通知；窗口内离开 `blocked/auth`、切换为其他 blocked kind、终端 finished/lost/removed，或快照同步后不再处于 auth 时立即取消。重复的同一 auth 状态不重置计时器；到期时再次校验终端、生命周期、当前状态和策略，仍处于同一次 auth 周期才进入原有去重、冷却和发送流程。其他 blocked 类型不受影响。
 
 当 `suppress_main_done_with_active_subagents = true`（默认）时，主 Agent 的 `working -> done`、启用 `notify_on_idle` 时的 `working -> idle` 以及正常 `finished` 补报都要先检查其所有后代终端（沿 `parent` 链递归，兼容 `scope = "all"` 下的 `machine/` 前缀）。只要存在仍活跃的后代——未被移除、状态不是 `finished`，且 `status` 为空或状态为 `working`、`blocked`、`error`——就抑制本次完成通知，并把本次 `working_since` 保留到 `delegated_started_at`（已有更早值时不覆盖）。子 Agent 汇报唤醒主 Agent 后，即使最后一轮收尾不足 `min_working_seconds`，最终完成通知仍按 `delegated_started_at` 计算总耗时；发出最终完成通知或主终端退出/移除后清空该字段。主 Agent 的 `blocked`、`error`、异常退出和 `lost` 不受此抑制影响。
 
@@ -235,7 +238,7 @@ hc events --json
 3. 随后的 `finished` 根据缓存解析结果：
    - 缓存为 `working`：按“工作后完成”处理，只有达到最短阈值才发主 agent 完成通知。
    - 缓存为 `done` 或 `idle`：按对应完成状态处理，但同样要求存在达到阈值的当前工作周期。
-   - 缓存为 `blocked` 或 `error`：即时通知已在进入该状态时处理，不额外发“完成”通知。
+   - 缓存为 `blocked` 或 `error`：即时通知已在进入该状态时处理（`blocked/auth` 在确认窗口后处理），不额外发“完成”通知。
    - 没有工作周期或从未观察到 agent status：不发完成通知。
 4. 发过完成通知后把该终端标为已结束；重复 `finished`、随后 `removed` 不得再次通知。
 
@@ -248,7 +251,8 @@ hc events --json
 | `done`、`idle` | 任意 | 永不通知 |
 | 正常退出 | `finished` 或 `exit_code = 0` | 永不通知 |
 | 被父进程回收 | `reason = "killed"` | 永不通知 |
-| 进入 `blocked` | 当前 kind 为 permission、question、auth | 立即发 `timeSensitive` |
+| 进入 `blocked` | 当前 kind 为 permission、question、未知 kind | 立即发 `timeSensitive` |
+| 进入 `blocked/auth` | 默认持续 10 秒确认窗口后仍为 auth | 发 `timeSensitive` |
 | 进入 `error` | 任意 error | 立即发 `timeSensitive` |
 | 异常退出 | `reason != "killed"` 且 `exit_code != 0` | 立即发 `timeSensitive` |
 | `lost` | 子 agent 尚未终止 | 立即发 `timeSensitive` |
@@ -299,6 +303,9 @@ hc events --json
 | 同一子 agent 卡住，冷却内重复巡检 | 不通知 |
 | 主/子 agent `lost` | 一次 `timeSensitive`，随后 `removed` 不重复 |
 | 首帧或重连快照包含 blocked 终端 | 不通知 |
+| `blocked/auth` 窗口内恢复 idle/working/done | 不通知，旧 timer 失效 |
+| `blocked/auth` 持续超过确认窗口 | 仅通知一次 |
+| 窗口内切换为 blocked(permission) | 取消 auth timer，permission 立即通知 |
 | 心跳持续到达，子 agent 无其他活动 | 心跳不重置卡住计时 |
 | 本地模式收到 `box/t7` | 不进入状态机，不调用 `hc read` |
 
@@ -404,6 +411,7 @@ scope = "local"
 min_working_seconds = 15
 subagent_stuck_timeout_minutes = 10
 stuck_cooldown_seconds = 300
+blocked_auth_confirmation_seconds = 10
 suppress_main_done_with_active_subagents = true
 
 [machines]
@@ -452,7 +460,7 @@ enabled = false
 校验规则：
 
 - `schema_version` 当前只接受 `1`；未知字段按配置错误处理，防止拼写错误被静默忽略。
-- `scope` 只能是 `local` 或 `all`；`min_working_seconds`、超时和退避不得为负；卡住超时为 0 时明确关闭该功能。
+- `scope` 只能是 `local` 或 `all`；`min_working_seconds`、超时和退避不得为负；卡住超时为 0 时明确关闭该功能；`blocked_auth_confirmation_seconds` 为 0 时立即通知 auth。
 - `queue_capacity >= 1`，读取行数必须为正，endpoint 名称必须唯一。
 - `run`、`notify --test` 和 `service install` 至少要求一个启用的 endpoint。`config validate` 可以报告该问题而不写配置。
 - 服务器只接受 `http` 或 `https`，不得在 URL 中携带用户名密码。`device_key` 非空，并在日志中脱敏。

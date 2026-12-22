@@ -82,12 +82,18 @@ func (f ScreenReaderFunc) ReadScreenSummary(ctx context.Context, terminal string
 type Clock interface {
 	Now() time.Time
 	NewTicker(d time.Duration) Ticker
+	AfterFunc(d time.Duration, f func()) Timer
 }
 
 // Ticker is the minimal ticker surface used by Engine.Run.
 type Ticker interface {
 	Chan() <-chan time.Time
 	Stop()
+}
+
+// Timer is the minimal one-shot timer surface used for confirmation windows.
+type Timer interface {
+	Stop() bool
 }
 
 // Options configures an Engine.

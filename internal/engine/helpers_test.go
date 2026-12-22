@@ -79,6 +79,7 @@ type fakeClock struct {
 	mu      sync.Mutex
 	now     time.Time
 	tickers []*fakeTicker
+	timers  []*fakeTimer
 	created chan *fakeTicker
 }
 
@@ -94,9 +95,20 @@ func (c *fakeClock) Now() time.Time {
 
 func (c *fakeClock) Advance(d time.Duration) time.Time {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.now = c.now.Add(d)
-	return c.now
+	now := c.now
+	var due []*fakeTimer
+	for _, timer := range c.timers {
+		if !timer.stopped && !timer.fired && !timer.due.After(now) {
+			timer.fired = true
+			due = append(due, timer)
+		}
+	}
+	c.mu.Unlock()
+	for _, timer := range due {
+		timer.fn()
+	}
+	return now
 }
 
 func (c *fakeClock) NewTicker(d time.Duration) Ticker {
@@ -109,6 +121,21 @@ func (c *fakeClock) NewTicker(d time.Duration) Ticker {
 	default:
 	}
 	return t
+}
+
+func (c *fakeClock) AfterFunc(d time.Duration, f func()) Timer {
+	if d < 0 {
+		d = 0
+	}
+	c.mu.Lock()
+	timer := &fakeTimer{
+		clock: c,
+		due:   c.now.Add(d),
+		fn:    f,
+	}
+	c.timers = append(c.timers, timer)
+	c.mu.Unlock()
+	return timer
 }
 
 func (c *fakeClock) Tick() {
@@ -148,6 +175,24 @@ func (t *fakeTicker) Stop() {
 	t.mu.Lock()
 	t.stopped = true
 	t.mu.Unlock()
+}
+
+type fakeTimer struct {
+	clock   *fakeClock
+	due     time.Time
+	fn      func()
+	stopped bool
+	fired   bool
+}
+
+func (t *fakeTimer) Stop() bool {
+	t.clock.mu.Lock()
+	defer t.clock.mu.Unlock()
+	if t.stopped || t.fired {
+		return false
+	}
+	t.stopped = true
+	return true
 }
 
 type testScreenReader struct {

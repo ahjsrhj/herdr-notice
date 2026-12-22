@@ -36,6 +36,7 @@ type Engine struct {
 	stuckTimeout       time.Duration
 	stuckCooldown      time.Duration
 	stuckCheckInterval time.Duration
+	blockedAuthGrace   time.Duration
 
 	screenReader                        ScreenReader
 	fetchScreenSummary                  bool
@@ -53,10 +54,12 @@ type Engine struct {
 	summaryMaxChars int
 	icon            string
 
-	mu        sync.Mutex
-	terminals map[string]*trackedTerminal
-	summary   *summaryPool
-	closeOnce sync.Once
+	mu                    sync.Mutex
+	terminals             map[string]*trackedTerminal
+	summary               *summaryPool
+	closed                bool
+	pendingAuthDispatchWG sync.WaitGroup
+	closeOnce             sync.Once
 }
 
 type trackedTerminal struct {
@@ -99,6 +102,13 @@ type trackedTerminal struct {
 	stuckFingerprint  string
 	stuckLastNotified time.Time
 	cooldowns         map[string]time.Time
+
+	pendingBlockedAuth *pendingBlockedAuthNotification
+}
+
+type pendingBlockedAuthNotification struct {
+	timer     Timer
+	lifecycle uint64
 }
 
 type realClock struct{}
@@ -110,6 +120,10 @@ func (realClock) NewTicker(d time.Duration) Ticker {
 		d = time.Second
 	}
 	return &realTicker{ticker: time.NewTicker(d)}
+}
+
+func (realClock) AfterFunc(d time.Duration, f func()) Timer {
+	return time.AfterFunc(d, f)
 }
 
 type realTicker struct {
@@ -159,6 +173,9 @@ func New(opts Options) (*Engine, error) {
 	}
 	if cfg.StuckCooldownSeconds < 0 {
 		return nil, errors.New("engine: stuck_cooldown_seconds must not be negative")
+	}
+	if cfg.BlockedAuthConfirmationSeconds < 0 {
+		return nil, errors.New("engine: blocked_auth_confirmation_seconds must not be negative")
 	}
 
 	notif := cfg.Notification
@@ -274,6 +291,7 @@ func New(opts Options) (*Engine, error) {
 		stuckTimeout:                        time.Duration(cfg.SubagentStuckTimeoutMinutes) * time.Minute,
 		stuckCooldown:                       time.Duration(cfg.StuckCooldownSeconds) * time.Second,
 		stuckCheckInterval:                  checkInterval,
+		blockedAuthGrace:                    time.Duration(cfg.BlockedAuthConfirmationSeconds) * time.Second,
 		screenReader:                        reader,
 		fetchScreenSummary:                  opts.FetchScreenSummary,
 		notifyOnIdle:                        opts.NotifyOnIdle,
@@ -485,9 +503,17 @@ func (e *Engine) Snapshot() Snapshot {
 	return out
 }
 
-// Close stops background summary workers. It is safe to call multiple times.
+// Close cancels pending confirmation timers and stops background summary
+// workers. It is safe to call multiple times.
 func (e *Engine) Close() error {
 	e.closeOnce.Do(func() {
+		e.mu.Lock()
+		e.closed = true
+		for _, st := range e.terminals {
+			e.cancelBlockedAuthLocked(st)
+		}
+		e.mu.Unlock()
+		e.pendingAuthDispatchWG.Wait()
 		if e.summary != nil {
 			e.summary.close()
 		}
@@ -498,13 +524,15 @@ func (e *Engine) Close() error {
 func (e *Engine) applySnapshotLocked(snapshot *hc.Snapshot, now time.Time) {
 	next := make(map[string]*trackedTerminal, len(snapshot.Terminals))
 	snapshotStarts := make(map[string]time.Time, len(snapshot.Terminals))
+	preservedAuth := make(map[*pendingBlockedAuthNotification]struct{})
 	for i := range snapshot.Terminals {
 		record := snapshot.Terminals[i]
 		if record.Address == "" || !e.includeAddress(record.Address) {
 			continue
 		}
 		st := e.newTerminalState(record, now)
-		if previous := e.terminals[record.Address]; previous != nil {
+		previous := e.terminals[record.Address]
+		if previous != nil {
 			if !previous.synthetic {
 				st.lifecycle = previous.lifecycle
 			}
@@ -524,16 +552,43 @@ func (e *Engine) applySnapshotLocked(snapshot *hc.Snapshot, now time.Time) {
 			}
 		}
 		st.observedState = statusFingerprint(st.currentStatus)
+		if e.snapshotPreservesBlockedAuth(previous, st) {
+			st.pendingBlockedAuth = previous.pendingBlockedAuth
+			preservedAuth[st.pendingBlockedAuth] = struct{}{}
+		}
 		if st.terminated {
 			st.clearDelegatedStart()
 		}
 		next[record.Address] = st
 		snapshotStarts[record.Address] = snapshotTerminalStart(record, now)
 	}
+	for _, previous := range e.terminals {
+		if previous.pendingBlockedAuth == nil {
+			continue
+		}
+		if _, ok := preservedAuth[previous.pendingBlockedAuth]; !ok {
+			e.cancelBlockedAuthLocked(previous)
+		}
+	}
 	e.terminals = next
 	if e.suppressMainDoneWithActiveSubagents {
 		e.restoreDelegatedStartsLocked(snapshotStarts)
 	}
+}
+
+func (e *Engine) snapshotPreservesBlockedAuth(previous, current *trackedTerminal) bool {
+	if previous == nil || previous.pendingBlockedAuth == nil || current == nil {
+		return false
+	}
+	if previous.createdMS != current.createdMS ||
+		current.lifecycle != previous.pendingBlockedAuth.lifecycle ||
+		current.terminated ||
+		statusFingerprint(previous.currentStatus) != "blocked:auth" ||
+		statusFingerprint(current.currentStatus) != "blocked:auth" ||
+		!policyAllowsImmediate(current.role, current.policy) {
+		return false
+	}
+	return true
 }
 
 func (e *Engine) restoreDelegatedStartsLocked(snapshotStarts map[string]time.Time) {
@@ -608,8 +663,12 @@ func (e *Engine) handleCreatedLocked(event *hc.Event, now time.Time) []notificat
 	}
 
 	lifecycle := uint64(1)
-	if previous := e.terminals[record.Address]; previous != nil && !previous.synthetic {
-		lifecycle = previous.lifecycle + 1
+	previous := e.terminals[record.Address]
+	if previous != nil {
+		e.cancelBlockedAuthLocked(previous)
+		if !previous.synthetic {
+			lifecycle = previous.lifecycle + 1
+		}
 	}
 	st := e.newTerminalState(*record, now)
 	st.lifecycle = lifecycle
@@ -646,6 +705,7 @@ func (e *Engine) handleStatusLocked(event *hc.Event, now time.Time) []notificati
 	}
 
 	if event.Data.Status == nil {
+		e.cancelBlockedAuthLocked(st)
 		oldRole := st.role
 		oldObserved := st.observedState
 		st.role = computeRole(st)
@@ -681,6 +741,9 @@ func (e *Engine) applyStatusLocked(st *trackedTerminal, status *hc.Status, now t
 		st.cooldowns = make(map[string]time.Time)
 	}
 	newObserved := statusFingerprint(newStatus)
+	if newObserved != "blocked:auth" || !policyAllowsImmediate(st.role, st.policy) {
+		e.cancelBlockedAuthLocked(st)
+	}
 	if oldObserved != newObserved {
 		st.deleteCooldownForObserved(oldRole, oldObserved)
 	}
@@ -747,27 +810,15 @@ func (e *Engine) applyStatusLocked(st *trackedTerminal, status *hc.Status, now t
 			return nil
 		}
 		kind := blockedKind(newStatus)
-		if kind != "" && kind != "permission" && kind != "question" && kind != "auth" {
-			e.logger.Warn("unknown blocked kind; treating as urgent",
-				"terminal", st.key,
-				"kind", kind,
-			)
-		}
-		if e.cooldownActive(st, newObserved, now) {
-			e.logger.Debug("blocked notification suppressed by cooldown",
-				"terminal", st.key,
-				"state", newObserved,
-			)
+		if kind == "auth" && e.blockedAuthGrace > 0 {
+			e.scheduleBlockedAuthLocked(st)
 			return nil
 		}
-		e.setCooldown(st, newObserved, now)
-		return []notificationCandidate{e.buildCandidate(
-			st,
-			kindBlocked,
-			st.lastStatus,
-			"需要处理阻塞状态，详情请在 herdr 中查看。",
-			statusMessageID(st, kindBlocked, newObserved),
-		)}
+		candidate, ok := e.blockedNotificationLocked(st, newStatus, newObserved, now)
+		if !ok {
+			return nil
+		}
+		return []notificationCandidate{candidate}
 
 	case "error":
 		st.endCycle(now)
@@ -801,6 +852,91 @@ func (e *Engine) applyStatusLocked(st *trackedTerminal, status *hc.Status, now t
 		st.cycleEligible = false
 		return nil
 	}
+}
+
+func (e *Engine) scheduleBlockedAuthLocked(st *trackedTerminal) {
+	if st == nil || e.blockedAuthGrace <= 0 || e.closed || st.pendingBlockedAuth != nil {
+		return
+	}
+	pending := &pendingBlockedAuthNotification{lifecycle: st.lifecycle}
+	st.pendingBlockedAuth = pending
+	pending.timer = e.clock.AfterFunc(e.blockedAuthGrace, func() {
+		e.confirmBlockedAuth(st.key, pending)
+	})
+}
+
+func (e *Engine) confirmBlockedAuth(key string, pending *pendingBlockedAuthNotification) {
+	now := e.clock.Now()
+
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	st := e.terminals[key]
+	if st == nil || st.pendingBlockedAuth != pending {
+		e.mu.Unlock()
+		return
+	}
+	st.pendingBlockedAuth = nil
+	if st.lifecycle != pending.lifecycle ||
+		st.terminated ||
+		st.currentStatus == nil ||
+		statusFingerprint(st.currentStatus) != "blocked:auth" ||
+		!policyAllowsImmediate(st.role, st.policy) {
+		e.mu.Unlock()
+		return
+	}
+
+	candidate, ok := e.blockedNotificationLocked(st, st.currentStatus, "blocked:auth", now)
+	if !ok {
+		e.mu.Unlock()
+		return
+	}
+	e.pendingAuthDispatchWG.Add(1)
+	e.mu.Unlock()
+	defer e.pendingAuthDispatchWG.Done()
+	e.dispatch(context.Background(), candidate)
+}
+
+func (e *Engine) cancelBlockedAuthLocked(st *trackedTerminal) {
+	if st == nil || st.pendingBlockedAuth == nil {
+		return
+	}
+	if st.pendingBlockedAuth.timer != nil {
+		st.pendingBlockedAuth.timer.Stop()
+	}
+	st.pendingBlockedAuth = nil
+}
+
+func (e *Engine) blockedNotificationLocked(
+	st *trackedTerminal,
+	status *hc.Status,
+	observed string,
+	now time.Time,
+) (notificationCandidate, bool) {
+	kind := blockedKind(status)
+	if kind != "" && kind != "permission" && kind != "question" && kind != "auth" {
+		e.logger.Warn("unknown blocked kind; treating as urgent",
+			"terminal", st.key,
+			"kind", kind,
+		)
+	}
+	if e.cooldownActive(st, observed, now) {
+		e.logger.Debug("blocked notification suppressed by cooldown",
+			"terminal", st.key,
+			"state", observed,
+		)
+		return notificationCandidate{}, false
+	}
+	e.setCooldown(st, observed, now)
+	return e.buildCandidate(
+		st,
+		kindBlocked,
+		status,
+		"需要处理阻塞状态，详情请在 herdr 中查看。",
+		statusMessageID(st, kindBlocked, observed),
+	), true
 }
 
 func (e *Engine) handleTitleLocked(event *hc.Event, now time.Time) {
@@ -894,6 +1030,9 @@ func (e *Engine) handleLabelsLocked(event *hc.Event, now time.Time) {
 	st.policy = e.parsePolicy(st.labels, st.key)
 
 	if st.role != oldRole || st.policy != oldPolicy {
+		if !policyAllowsImmediate(st.role, st.policy) {
+			e.cancelBlockedAuthLocked(st)
+		}
 		st.observedState = statusFingerprint(st.currentStatus)
 		st.cooldowns = make(map[string]time.Time)
 		st.stuckActive = false
@@ -909,6 +1048,7 @@ func (e *Engine) handleFinishedLocked(event *hc.Event, now time.Time) []notifica
 	}
 	st.lastActivityAt = now
 	st.clearStuckForActivity()
+	e.cancelBlockedAuthLocked(st)
 	if st.terminated {
 		return nil
 	}
@@ -992,6 +1132,7 @@ func (e *Engine) handleLostLocked(event *hc.Event, now time.Time) []notification
 	}
 	st.lastActivityAt = now
 	st.clearStuckForActivity()
+	e.cancelBlockedAuthLocked(st)
 	if st.terminated {
 		return nil
 	}
@@ -1021,6 +1162,9 @@ func (e *Engine) handleLostLocked(event *hc.Event, now time.Time) []notification
 func (e *Engine) handleRemovedLocked(event *hc.Event) {
 	if event.Terminal == "" {
 		return
+	}
+	if st := e.terminals[event.Terminal]; st != nil {
+		e.cancelBlockedAuthLocked(st)
 	}
 	delete(e.terminals, event.Terminal)
 }
