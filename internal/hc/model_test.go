@@ -302,3 +302,47 @@ func TestTerminalHelpers(t *testing.T) {
 		t.Fatalf("remote terminal helpers = live %v remote %v", remote.IsLive(), remote.IsRemote())
 	}
 }
+
+func TestForegroundEventUsesTopLevelData(t *testing.T) {
+	line := `{"jsonrpc":"2.0","method":"event","params":{"type":"foreground","terminal":"t10d","seq":42,"data":{"argv":["agy"],"cwd":"/Users/rhj/Works/Access/v3/vtn-mpa-v3","name":"agy","pid":4242}}}`
+	msg, err := decodeNotificationLine([]byte(line))
+	if err != nil {
+		t.Fatalf("decodeNotificationLine() error = %v", err)
+	}
+	if msg.Kind != MessageEvent || msg.Event == nil {
+		t.Fatalf("message = %+v, want event", msg)
+	}
+	event := msg.Event
+	if event.Type != EventForeground || event.Terminal != "t10d" || event.Seq != 42 {
+		t.Fatalf("event header = %+v", event)
+	}
+	foreground := event.Data.Foreground
+	if foreground == nil {
+		t.Fatalf("event foreground = nil; data = %s", event.Data.Raw)
+	}
+	if foreground.Cwd != "/Users/rhj/Works/Access/v3/vtn-mpa-v3" ||
+		foreground.Name != "agy" ||
+		len(foreground.Argv) != 1 ||
+		foreground.Argv[0] != "agy" ||
+		foreground.Pid != 4242 {
+		t.Fatalf("event foreground = %+v", foreground)
+	}
+}
+
+func TestSnapshotTerminalCarriesForegroundCwd(t *testing.T) {
+	line := `{"channel":null,"seq":1,"terminals":[{"address":"t10d","cwd":"/Users/rhj/Works/Access/v3/vtn-int-h5","foreground":{"argv":["agy"],"cwd":"/Users/rhj/Works/Access/v3/vtn-mpa-v3","name":"agy","pid":4242},"state":"live"}]}`
+	snapshot, err := decodeSnapshot([]byte(line))
+	if err != nil {
+		t.Fatalf("decodeSnapshot() error = %v", err)
+	}
+	if len(snapshot.Terminals) != 1 {
+		t.Fatalf("terminals = %+v, want 1", snapshot.Terminals)
+	}
+	terminal := snapshot.Terminals[0]
+	if terminal.Cwd != "/Users/rhj/Works/Access/v3/vtn-int-h5" {
+		t.Fatalf("terminal cwd = %q", terminal.Cwd)
+	}
+	if terminal.Foreground == nil || terminal.Foreground.Cwd != "/Users/rhj/Works/Access/v3/vtn-mpa-v3" {
+		t.Fatalf("terminal foreground = %+v", terminal.Foreground)
+	}
+}

@@ -182,7 +182,7 @@ func buildSubtitle(t *trackedTerminal, status *hc.Status) string {
 		parts = append(parts, value)
 	}
 
-	add(projectName(t.cwd), 32)
+	add(terminalProjectName(t), 32)
 	add(t.key, 48)
 	if status != nil {
 		switch {
@@ -200,6 +200,53 @@ func buildSubtitle(t *trackedTerminal, status *hc.Status) string {
 		return ""
 	}
 	return truncateRunes(strings.Join(parts, " · "), 120)
+}
+
+func terminalProjectName(t *trackedTerminal) string {
+	if name := projectName(t.foregroundCwd); name != "" {
+		return name
+	}
+	if name := projectName(t.cwd); name != "" {
+		return name
+	}
+	return projectNameFromWhere(t.labels["where"])
+}
+
+func projectNameFromWhere(where string) string {
+	where = strings.TrimSpace(hc.StripANSI(where))
+	if where == "" {
+		return ""
+	}
+	slash := strings.LastIndex(where, "/")
+	if slash <= 0 || slash >= len(where)-1 || where[slash-1] != ' ' || where[slash+1] != ' ' {
+		return where
+	}
+	suffix := strings.TrimSpace(where[slash+1:])
+	if suffix == "" || !isDigits(suffix) {
+		return where
+	}
+	prefix := strings.TrimSpace(where[:slash])
+	if prefix == "" {
+		return where
+	}
+	if strings.ContainsAny(prefix, `/\`) {
+		if name := projectName(prefix); name != "" {
+			return name
+		}
+	}
+	return prefix
+}
+
+func isDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func projectName(cwd string) string {

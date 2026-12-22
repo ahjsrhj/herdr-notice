@@ -64,13 +64,15 @@ type trackedTerminal struct {
 	machine string
 	remote  bool
 
-	parent string
-	labels map[string]string
-	title  string
-	cwd    string
-	name   string
-	turn   uint64
+	parent        string
+	labels        map[string]string
+	title         string
+	cwd           string
+	foregroundCwd string
+	name          string
+	turn          uint64
 
+	createdMS  uint64
 	reported   bool
 	knownAgent bool
 
@@ -505,6 +507,9 @@ func (e *Engine) applySnapshotLocked(snapshot *hc.Snapshot, now time.Time) {
 			if !previous.synthetic {
 				st.lifecycle = previous.lifecycle
 			}
+			if previous.createdMS == record.CreatedMS && st.foregroundCwd == "" {
+				st.foregroundCwd = previous.foregroundCwd
+			}
 			st.cooldowns = pruneCooldowns(previous.cooldowns, now)
 			st.delegatedStartedAt = cloneTime(previous.delegatedStartedAt)
 		}
@@ -544,7 +549,9 @@ func (e *Engine) handleEventLocked(event *hc.Event, now time.Time) []notificatio
 		return e.handleLostLocked(event, now)
 	case hc.EventRemoved:
 		e.handleRemovedLocked(event)
-	case hc.EventKeep, hc.EventSize, hc.EventForeground:
+	case hc.EventForeground:
+		e.handleForegroundLocked(event, now)
+	case hc.EventKeep, hc.EventSize:
 		e.touchLocked(event.Terminal, now)
 	default:
 		// Unknown future events keep the connection alive but do not mutate
@@ -780,6 +787,16 @@ func (e *Engine) handleTurnLocked(event *hc.Event, now time.Time) {
 	}
 }
 
+func (e *Engine) handleForegroundLocked(event *hc.Event, now time.Time) {
+	st := e.ensureTrackedLocked(event.Terminal, now)
+	if st == nil {
+		return
+	}
+	st.lastActivityAt = now
+	st.clearStuckForActivity()
+	st.applyForeground(event.Data.Foreground)
+}
+
 func (e *Engine) handleLabelsLocked(event *hc.Event, now time.Time) {
 	st := e.ensureTrackedLocked(event.Terminal, now)
 	if st == nil {
@@ -799,6 +816,7 @@ func (e *Engine) handleLabelsLocked(event *hc.Event, now time.Time) {
 		st.labels = cloneLabels(labels)
 	}
 	if record := event.Data.Record; record != nil {
+		st.applyForeground(record.Foreground)
 		if record.State != "" {
 			// A full hc Terminal record carries every metadata field, including
 			// explicit empty values. Apply them as a replacement.
@@ -1174,8 +1192,10 @@ func (e *Engine) newTerminalState(record hc.Terminal, now time.Time) *trackedTer
 		labels:         labels,
 		title:          record.Title,
 		cwd:            record.Cwd,
+		foregroundCwd:  foregroundCwd(record.Foreground),
 		name:           stringValue(record.Name),
 		turn:           record.Turn,
+		createdMS:      record.CreatedMS,
 		reported:       record.Reported,
 		knownAgent:     record.Reported || len(record.Records) > 0 || record.Status != nil || isAgentLabel(labels),
 		lastActivityAt: now,
@@ -1187,6 +1207,19 @@ func (e *Engine) newTerminalState(record hc.Terminal, now time.Time) *trackedTer
 	st.role = computeRole(st)
 	st.policy = e.parsePolicy(st.labels, st.key)
 	return st
+}
+
+func (st *trackedTerminal) applyForeground(foreground *hc.Foreground) {
+	if cwd := foregroundCwd(foreground); cwd != "" {
+		st.foregroundCwd = cwd
+	}
+}
+
+func foregroundCwd(foreground *hc.Foreground) string {
+	if foreground == nil {
+		return ""
+	}
+	return strings.TrimSpace(foreground.Cwd)
 }
 
 func (e *Engine) includeAddress(address string) bool {
