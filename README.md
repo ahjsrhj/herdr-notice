@@ -30,7 +30,7 @@ curl -fsSL https://github.com/ahjsrhj/herdr-notice/releases/latest/download/inst
 powershell -c "irm https://github.com/ahjsrhj/herdr-notice/releases/latest/download/install.ps1 | iex"
 ```
 
-安装脚本会通过 GitHub API 的 `releases/latest` 解析最新版本，并与已安装的 `herdr-notice version` 比较：
+安装脚本优先从 GitHub `releases/latest` 的重定向地址解析最新版本，失败时再尝试 GitHub API；若两者都无法解析，则直接从 `releases/latest/download` 下载并用 `checksums.txt` 校验。解析到版本时，会与已安装的 `herdr-notice version` 比较：
 
 - 已是相同版本时打印最新版本并跳过下载。
 - 有新版本时下载对应平台二进制，使用 Release 中的 `checksums.txt` 校验 SHA-256，再原子替换。

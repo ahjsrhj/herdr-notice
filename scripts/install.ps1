@@ -102,7 +102,65 @@ function Resolve-GitHubRepoSlug {
     return $null
 }
 
-function Resolve-LatestVersion {
+function Get-ReleaseTagFromUrl {
+    param([AllowEmptyString()][string]$Value)
+
+    if (-not $Value) {
+        return $null
+    }
+    $match = [regex]::Match($Value, '/releases/tag/([^/?#]+)')
+    if (-not $match.Success) {
+        return $null
+    }
+    $tag = $match.Groups[1].Value
+    if ($tag -match '\s' -or $tag.Contains('/')) {
+        return $null
+    }
+    return $tag
+}
+
+function Resolve-LatestVersionFromRedirect {
+    param([Parameter(Mandatory = $true)][string]$RepoSlug)
+
+    $latestUrl = "https://github.com/$RepoSlug/releases/latest"
+    $request = [System.Net.HttpWebRequest]::Create($latestUrl)
+    $request.Method = 'GET'
+    $request.AllowAutoRedirect = $false
+    $request.UserAgent = 'herdr-notice-installer'
+    $request.Accept = 'text/html,application/xhtml+xml'
+    $request.Timeout = 20000
+    $request.ReadWriteTimeout = 20000
+    $response = $null
+    try {
+        try {
+            $response = $request.GetResponse()
+        } catch [System.Net.WebException] {
+            if ($null -eq $_.Exception.Response) {
+                return $null
+            }
+            $response = $_.Exception.Response
+        }
+        $tag = Get-ReleaseTagFromUrl -Value $response.Headers['Location']
+        if ($tag) {
+            return $tag
+        }
+        if ($null -ne $response.ResponseUri) {
+            $tag = Get-ReleaseTagFromUrl -Value $response.ResponseUri.AbsoluteUri
+            if ($tag) {
+                return $tag
+            }
+        }
+        return $null
+    } catch {
+        return $null
+    } finally {
+        if ($null -ne $response) {
+            $response.Dispose()
+        }
+    }
+}
+
+function Resolve-LatestVersionFromApi {
     param([Parameter(Mandatory = $true)][string]$RepoSlug)
 
     $headers = @{
@@ -119,13 +177,23 @@ function Resolve-LatestVersion {
     try {
         $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoSlug/releases/latest" -Headers $headers -Method Get
     } catch {
-        Fail "failed to resolve the latest release for $RepoSlug from GitHub API: $($_.Exception.Message)"
+        return $null
     }
     $tag = [string]$release.tag_name
-    if (-not $tag) {
-        Fail "GitHub API response for $RepoSlug did not contain a release tag_name"
+    if (-not $tag -or $tag -match '\s' -or $tag.Contains('/')) {
+        return $null
     }
     return $tag
+}
+
+function Resolve-LatestVersion {
+    param([Parameter(Mandatory = $true)][string]$RepoSlug)
+
+    $tag = Resolve-LatestVersionFromRedirect -RepoSlug $RepoSlug
+    if ($tag) {
+        return $tag
+    }
+    return Resolve-LatestVersionFromApi -RepoSlug $RepoSlug
 }
 
 function Assert-Version {
@@ -491,11 +559,20 @@ try {
         if ($repoSlug) {
             if (-not $version -or $version -eq 'latest') {
                 $version = Resolve-LatestVersion -RepoSlug $repoSlug
-                $resolvedLatest = $true
+                if ($version) {
+                    Assert-Version -Value $version
+                    $targetVersion = $version
+                    $resolvedLatest = $true
+                    $releaseBase = "https://github.com/$repoSlug/releases/download/$version"
+                } else {
+                    $releaseBase = "https://github.com/$repoSlug/releases/latest/download"
+                    Write-Warning "could not resolve the latest release tag for $repoSlug; downloading directly from $releaseBase"
+                }
+            } else {
+                Assert-Version -Value $version
+                $targetVersion = $version
+                $releaseBase = "https://github.com/$repoSlug/releases/download/$version"
             }
-            Assert-Version -Value $version
-            $targetVersion = $version
-            $releaseBase = "https://github.com/$repoSlug/releases/download/$version"
         } elseif ($repo -match '^https?://') {
             if ($version -and $version -ne 'latest') {
                 Assert-Version -Value $version
@@ -675,7 +752,12 @@ try {
     if ($targetVersion) {
         Write-Host "installed herdr-notice $targetVersion to $installPath"
     } else {
-        Write-Host "installed herdr-notice to $installPath"
+        $installedVersion = Get-InstalledVersion -Path $installPath
+        if ($installedVersion) {
+            Write-Host "installed herdr-notice $installedVersion to $installPath"
+        } else {
+            Write-Host "installed herdr-notice to $installPath"
+        }
     }
     if ($pathChanged) {
         Write-Host 'added the install directory to the user PATH; open a new terminal to pick it up'

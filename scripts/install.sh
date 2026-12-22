@@ -122,30 +122,104 @@ fetch_github_release() {
 	if command -v curl >/dev/null 2>&1; then
 		if [ -n "$github_token" ]; then
 			curl -fsSL --retry 3 --connect-timeout 10 \
+				-A 'herdr-notice-installer' \
 				-H 'Accept: application/vnd.github+json' \
 				-H "Authorization: Bearer $github_token" \
 				-o "$github_dest" "$github_url"
 		else
 			curl -fsSL --retry 3 --connect-timeout 10 \
+				-A 'herdr-notice-installer' \
 				-H 'Accept: application/vnd.github+json' \
 				-o "$github_dest" "$github_url"
 		fi
 	elif command -v wget >/dev/null 2>&1; then
 		if [ -n "$github_token" ]; then
-			wget -q --header='Accept: application/vnd.github+json' \
+			wget -q --user-agent='herdr-notice-installer' \
+				--header='Accept: application/vnd.github+json' \
 				--header="Authorization: Bearer $github_token" \
 				-O "$github_dest" "$github_url"
 		else
-			wget -q --header='Accept: application/vnd.github+json' \
+			wget -q --user-agent='herdr-notice-installer' \
+				--header='Accept: application/vnd.github+json' \
 				-O "$github_dest" "$github_url"
 		fi
 	else
-		die "curl or wget is required to resolve the latest herdr-notice release"
+		return 1
 	fi
 }
 
 parse_release_tag() {
 	sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | sed -n '1p'
+}
+
+parse_release_url_tag() {
+	case "$1" in
+	*"/releases/tag/"*)
+		;;
+	*)
+		return 0
+		;;
+	esac
+	release_url_tag=${1#*"/releases/tag/"}
+	release_url_tag=${release_url_tag%%[?#]*}
+	release_url_tag=${release_url_tag%%/*}
+	case "$release_url_tag" in
+	"" | *[[:space:]]*)
+		;;
+	*)
+		printf '%s\n' "$release_url_tag"
+		;;
+	esac
+}
+
+resolve_latest_version() {
+	resolve_repo_slug=$1
+	resolve_latest_url="https://github.com/$resolve_repo_slug/releases/latest"
+	resolve_tag=""
+
+	if command -v curl >/dev/null 2>&1; then
+		resolve_target=$(curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 \
+			-A 'herdr-notice-installer' \
+			-o /dev/null -w '%{url_effective}' "$resolve_latest_url" 2>/dev/null) ||
+			resolve_target=""
+		resolve_tag=$(parse_release_url_tag "$resolve_target")
+	fi
+
+	if [ -z "$resolve_tag" ] && command -v wget >/dev/null 2>&1; then
+		resolve_headers=$(wget -S --max-redirect=0 --timeout=20 --tries=1 \
+			--user-agent='herdr-notice-installer' \
+			-O /dev/null "$resolve_latest_url" 2>&1) || true
+		resolve_location=$(printf '%s\n' "$resolve_headers" | awk '
+			tolower($1) == "location:" {
+				sub(/^[^:]*:[[:space:]]*/, "")
+				sub(/\r$/, "")
+				print
+				exit
+			}
+		')
+		resolve_tag=$(parse_release_url_tag "$resolve_location")
+	fi
+
+	if [ -n "$resolve_tag" ]; then
+		printf '%s\n' "$resolve_tag"
+		return 0
+	fi
+
+	resolve_api_file="$tmp_dir/release.json"
+	if fetch_github_release \
+		"https://api.github.com/repos/$resolve_repo_slug/releases/latest" \
+		"$resolve_api_file"; then
+		resolve_tag=$(parse_release_tag "$resolve_api_file")
+	fi
+	case "$resolve_tag" in
+	"" | *[[:space:]]* | */*)
+		;;
+	*)
+		printf '%s\n' "$resolve_tag"
+		return 0
+		;;
+	esac
+	return 1
 }
 
 validate_version() {
@@ -426,18 +500,22 @@ else
 
 		if [ -n "$repo_slug" ]; then
 			if [ -z "$version" ] || [ "$version" = "latest" ]; then
-				release_json="$tmp_dir/release.json"
-				fetch_github_release \
-					"https://api.github.com/repos/$repo_slug/releases/latest" \
-					"$release_json" ||
-					die "failed to resolve the latest release for $repo_slug from GitHub API"
-				version=$(parse_release_tag "$release_json")
-				[ -n "$version" ] || die "GitHub API response did not contain a release tag_name"
-				resolved_latest=1
+				if version=$(resolve_latest_version "$repo_slug"); then
+					validate_version "$version"
+					resolved_latest=1
+					target_version="$version"
+					release_base="https://github.com/$repo_slug/releases/download/$version"
+				else
+					version=""
+					resolved_latest=1
+					release_base="https://github.com/$repo_slug/releases/latest/download"
+					warn "could not resolve the latest release tag for $repo_slug; downloading directly from $release_base"
+				fi
+			else
+				validate_version "$version"
+				target_version="$version"
+				release_base="https://github.com/$repo_slug/releases/download/$version"
 			fi
-			validate_version "$version"
-			target_version="$version"
-			release_base="https://github.com/$repo_slug/releases/download/$version"
 		elif [ "${repo#http://}" != "$repo" ] || [ "${repo#https://}" != "$repo" ]; then
 			if [ -n "$version" ] && [ "$version" != "latest" ]; then
 				validate_version "$version"
@@ -589,7 +667,12 @@ install_binary "$binary_path"
 if [ -n "$target_version" ]; then
 	printf 'installed herdr-notice %s to %s\n' "$target_version" "$install_path"
 else
-	printf 'installed herdr-notice to %s\n' "$install_path"
+	installed_version=$(installed_version_at "$install_path" 2>/dev/null || true)
+	if [ -n "$installed_version" ]; then
+		printf 'installed herdr-notice %s to %s\n' "$installed_version" "$install_path"
+	else
+		printf 'installed herdr-notice to %s\n' "$install_path"
+	fi
 fi
 
 case ":${PATH:-}:" in
