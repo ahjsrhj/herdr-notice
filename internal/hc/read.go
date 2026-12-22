@@ -34,8 +34,9 @@ func ReadScreenSummaryWithOptions(ctx context.Context, hcBin, addr string, lines
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if hcBin == "" {
-		hcBin = "hc"
+	binary, resolveErr := ResolveBinary(hcBin)
+	if resolveErr != nil {
+		return "", fmt.Errorf("hc read %q: %w", addr, resolveErr)
 	}
 	if lines <= 0 {
 		lines = DefaultReadLines
@@ -60,7 +61,7 @@ func ReadScreenSummaryWithOptions(ctx context.Context, hcBin, addr string, lines
 	readCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := commandContext(readCtx, hcBin, "read", addr, "--lines", strconv.Itoa(lines))
+	cmd := commandContext(readCtx, binary, "read", addr, "--lines", strconv.Itoa(lines))
 	cmd.WaitDelay = 250 * time.Millisecond
 	stdout := &tailBuffer{limit: 1 << 20}
 	stderr := &tailBuffer{limit: 64 << 10}

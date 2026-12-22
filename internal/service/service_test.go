@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -44,6 +45,7 @@ func TestRenderSystemdUnit(t *testing.T) {
 		"[Unit]",
 		"[Service]",
 		"Type=simple",
+		`Environment="PATH=/home/alice/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"`,
 		"WorkingDirectory=/home/alice",
 		"ExecStart=/home/alice/.local/bin/herdr-notice run --config /home/alice/.config/herdr-notice/config.toml",
 		"Restart=on-failure",
@@ -57,6 +59,107 @@ func TestRenderSystemdUnit(t *testing.T) {
 			t.Errorf("systemd unit missing %q:\n%s", want, unit)
 		}
 	}
+}
+
+func TestRenderSystemdUnitPathOrderAndDeduplication(t *testing.T) {
+	tests := []struct {
+		name       string
+		binaryPath string
+		want       []string
+	}{
+		{
+			name:       "binary directory first",
+			binaryPath: "/opt/herdr-notice/bin/herdr-notice",
+			want: []string{
+				"/opt/herdr-notice/bin",
+				"/home/alice/.local/bin",
+				"/usr/local/sbin",
+				"/usr/local/bin",
+				"/usr/sbin",
+				"/usr/bin",
+				"/sbin",
+				"/bin",
+			},
+		},
+		{
+			name:       "deduplicates binary directory",
+			binaryPath: "/usr/local/bin/herdr-notice",
+			want: []string{
+				"/usr/local/bin",
+				"/home/alice/.local/bin",
+				"/usr/local/sbin",
+				"/usr/sbin",
+				"/usr/bin",
+				"/sbin",
+				"/bin",
+			},
+		},
+		{
+			name:       "deduplicates home local bin",
+			binaryPath: "/home/alice/.local/bin/herdr-notice",
+			want: []string{
+				"/home/alice/.local/bin",
+				"/usr/local/sbin",
+				"/usr/local/bin",
+				"/usr/sbin",
+				"/usr/bin",
+				"/sbin",
+				"/bin",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := templateOptions()
+			opts.BinaryPath = tt.binaryPath
+			unit, err := RenderSystemdUnit(opts)
+			if err != nil {
+				t.Fatalf("RenderSystemdUnit() error = %v", err)
+			}
+			pathValue, ok := systemdEnvironmentPath(unit)
+			if !ok {
+				t.Fatalf("systemd unit missing Environment PATH:\n%s", unit)
+			}
+			got := strings.Split(pathValue, ":")
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("PATH = %#v, want %#v", got, tt.want)
+			}
+			seen := make(map[string]struct{}, len(got))
+			for _, entry := range got {
+				if _, ok := seen[entry]; ok {
+					t.Errorf("PATH contains duplicate entry %q: %#v", entry, got)
+				}
+				seen[entry] = struct{}{}
+			}
+		})
+	}
+}
+
+func TestRenderSystemdUnitEscapesPathEnvironment(t *testing.T) {
+	opts := templateOptions()
+	opts.HomeDir = `/home/alice/100%$x`
+	opts.BinaryPath = `/home/alice/A"B\C/100%$x/herdr-notice`
+	opts.ConfigPath = `/home/alice/config.toml`
+	opts.WorkDir = `/home/alice`
+
+	unit, err := RenderSystemdUnit(opts)
+	if err != nil {
+		t.Fatalf("RenderSystemdUnit() error = %v", err)
+	}
+	want := `Environment="PATH=/home/alice/A\"B\\C/100%%$x:/home/alice/100%%$x/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"`
+	if !strings.Contains(unit, want) {
+		t.Fatalf("systemd unit missing escaped PATH %q:\n%s", want, unit)
+	}
+}
+
+func systemdEnvironmentPath(unit string) (string, bool) {
+	for _, line := range strings.Split(unit, "\n") {
+		const prefix = `Environment="PATH=`
+		if strings.HasPrefix(line, prefix) && strings.HasSuffix(line, `"`) {
+			return strings.TrimSuffix(strings.TrimPrefix(line, prefix), `"`), true
+		}
+	}
+	return "", false
 }
 
 func TestRenderSystemdUnitEscapesArguments(t *testing.T) {

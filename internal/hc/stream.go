@@ -198,8 +198,13 @@ func (s *EventStream) Run(ctx context.Context, emit func(StreamMessage) error) e
 }
 
 func (s *EventStream) runOnce(ctx context.Context, emit func(StreamMessage) error) (bool, error) {
+	binary, resolveErr := ResolveBinary(s.opts.Binary)
+	if resolveErr != nil {
+		return false, fatalStreamError{err: fmt.Errorf("hc events: %w", resolveErr)}
+	}
+
 	cmdCtx, cancelCmd := context.WithCancel(ctx)
-	cmd := s.opts.CommandContext(cmdCtx, s.opts.Binary, "events", "--json")
+	cmd := s.opts.CommandContext(cmdCtx, binary, "events", "--json")
 	cmd.WaitDelay = 250 * time.Millisecond
 
 	// `hc events` treats stdin EOF as a request to stop; keep the pipe open
@@ -228,7 +233,7 @@ func (s *EventStream) runOnce(ctx context.Context, emit func(StreamMessage) erro
 		_ = stdin.Close()
 		_ = stdout.Close()
 		_ = stderr.Close()
-		return false, fatalStreamError{err: fmt.Errorf("hc events: start %q: %w", s.opts.Binary, err)}
+		return false, fatalStreamError{err: fmt.Errorf("hc events: start %q: %w", binary, err)}
 	}
 
 	var stderrBuf tailBuffer

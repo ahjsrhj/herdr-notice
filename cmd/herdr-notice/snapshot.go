@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os/exec"
-	"strings"
 	"sync"
 	"time"
 
@@ -46,9 +45,9 @@ func loadHCSnapshot(ctx context.Context, cfg config.Config, logger *slog.Logger)
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	hcBin := strings.TrimSpace(cfg.HC.Binary)
-	if hcBin == "" {
-		hcBin = "hc"
+	hcBin, err := hc.ResolveBinary(cfg.HC.Binary)
+	if err != nil {
+		return nil, fmt.Errorf("启动 hc 失败: %w", err)
 	}
 
 	fetchCtx, cancel := context.WithTimeout(ctx, snapshotFetchTimeout)

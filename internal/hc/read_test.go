@@ -13,7 +13,7 @@ import (
 
 func TestReadScreenSummaryWithOptions(t *testing.T) {
 	factory, _ := newHelperCommandFactory(t, "read-ok")
-	got, err := ReadScreenSummaryWithOptions(context.Background(), "hc", "t7", 15, ReadOptions{
+	got, err := ReadScreenSummaryWithOptions(context.Background(), filepath.Join("testdata", "hc"), "t7", 15, ReadOptions{
 		CommandContext: factory,
 	})
 	if err != nil {
@@ -25,7 +25,7 @@ func TestReadScreenSummaryWithOptions(t *testing.T) {
 	}
 
 	factory, _ = newHelperCommandFactory(t, "read-empty")
-	got, err = ReadScreenSummaryWithOptions(context.Background(), "hc", "t7", 0, ReadOptions{
+	got, err = ReadScreenSummaryWithOptions(context.Background(), filepath.Join("testdata", "hc"), "t7", 0, ReadOptions{
 		CommandContext: factory,
 	})
 	if err != nil {
@@ -38,7 +38,7 @@ func TestReadScreenSummaryWithOptions(t *testing.T) {
 
 func TestReadScreenSummaryErrors(t *testing.T) {
 	factory, _ := newHelperCommandFactory(t, "read-error")
-	_, err := ReadScreenSummaryWithOptions(context.Background(), "hc", "t7", 15, ReadOptions{
+	_, err := ReadScreenSummaryWithOptions(context.Background(), filepath.Join("testdata", "hc"), "t7", 15, ReadOptions{
 		CommandContext: factory,
 	})
 	if err == nil {
@@ -55,7 +55,7 @@ func TestReadScreenSummaryErrors(t *testing.T) {
 func TestReadScreenSummaryTimeout(t *testing.T) {
 	factory, _ := newHelperCommandFactory(t, "read-sleep")
 	start := time.Now()
-	_, err := ReadScreenSummaryWithOptions(context.Background(), "hc", "t7", 15, ReadOptions{
+	_, err := ReadScreenSummaryWithOptions(context.Background(), filepath.Join("testdata", "hc"), "t7", 15, ReadOptions{
 		Timeout:        50 * time.Millisecond,
 		CommandContext: factory,
 	})
@@ -89,5 +89,36 @@ exit 9
 	}
 	if got != "red line\nlast line" {
 		t.Fatalf("ReadScreenSummary() = %q", got)
+	}
+}
+
+func TestReadScreenSummaryFallsBackWhenPATHMissing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script helper is Unix-only")
+	}
+	home := t.TempDir()
+	script := filepath.Join(home, ".local", "bin", "hc")
+	content := `#!/bin/sh
+if [ "$1" = "read" ] && [ "$2" = "t7" ] && [ "$3" = "--lines" ] && [ "$4" = "15" ]; then
+  printf 'resolved from home\n'
+  exit 0
+fi
+exit 9
+`
+	if err := os.MkdirAll(filepath.Dir(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("HOME", home)
+
+	got, err := ReadScreenSummary(context.Background(), "", "t7", 15)
+	if err != nil {
+		t.Fatalf("ReadScreenSummary() error = %v", err)
+	}
+	if got != "resolved from home" {
+		t.Fatalf("ReadScreenSummary() = %q, want resolved from home", got)
 	}
 }

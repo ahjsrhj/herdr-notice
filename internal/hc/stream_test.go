@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -49,6 +50,7 @@ func waitRunDone(t *testing.T, done <-chan error, timeout time.Duration) error {
 func TestEventStreamReconnectsAfterExit(t *testing.T) {
 	factory, dir := newHelperCommandFactory(t, "events-reconnect")
 	stream, err := NewEventStream(StreamOptions{
+		Binary:           filepath.Join("testdata", "hc"),
 		HeartbeatTimeout: 2 * time.Second,
 		ReconnectInitial: 5 * time.Millisecond,
 		ReconnectMax:     20 * time.Millisecond,
@@ -103,6 +105,7 @@ func TestEventStreamReconnectsAfterExit(t *testing.T) {
 func TestEventStreamMissedTriggersResync(t *testing.T) {
 	factory, dir := newHelperCommandFactory(t, "events-missed")
 	stream, err := NewEventStream(StreamOptions{
+		Binary:           filepath.Join("testdata", "hc"),
 		HeartbeatTimeout: 2 * time.Second,
 		ReconnectInitial: 5 * time.Millisecond,
 		ReconnectMax:     20 * time.Millisecond,
@@ -157,6 +160,7 @@ func TestEventStreamMissedTriggersResync(t *testing.T) {
 func TestEventStreamHeartbeatKeepsConnectionAlive(t *testing.T) {
 	factory, dir := newHelperCommandFactory(t, "events-heartbeat")
 	stream, err := NewEventStream(StreamOptions{
+		Binary:           filepath.Join("testdata", "hc"),
 		HeartbeatTimeout: 80 * time.Millisecond,
 		ReconnectInitial: 5 * time.Millisecond,
 		ReconnectMax:     20 * time.Millisecond,
@@ -204,6 +208,7 @@ func TestEventStreamHeartbeatKeepsConnectionAlive(t *testing.T) {
 func TestEventStreamHeartbeatTimeoutReconnects(t *testing.T) {
 	factory, dir := newHelperCommandFactory(t, "events-silent")
 	stream, err := NewEventStream(StreamOptions{
+		Binary:           filepath.Join("testdata", "hc"),
 		HeartbeatTimeout: 40 * time.Millisecond,
 		ReconnectInitial: 5 * time.Millisecond,
 		ReconnectMax:     10 * time.Millisecond,
@@ -245,6 +250,7 @@ func TestEventStreamHeartbeatTimeoutReconnects(t *testing.T) {
 func TestEventStreamInvalidFirstLineReconnects(t *testing.T) {
 	factory, dir := newHelperCommandFactory(t, "events-invalid-first")
 	stream, err := NewEventStream(StreamOptions{
+		Binary:           filepath.Join("testdata", "hc"),
 		HeartbeatTimeout: 2 * time.Second,
 		ReconnectInitial: 5 * time.Millisecond,
 		ReconnectMax:     20 * time.Millisecond,
@@ -292,6 +298,7 @@ func TestEventStreamBackoffSequence(t *testing.T) {
 		delays []time.Duration
 	)
 	stream, err := NewEventStream(StreamOptions{
+		Binary:           filepath.Join("testdata", "hc"),
 		HeartbeatTimeout: 2 * time.Second,
 		ReconnectInitial: 5 * time.Millisecond,
 		ReconnectMax:     20 * time.Millisecond,
@@ -380,6 +387,7 @@ func TestEventStreamStableRunResetsBackoff(t *testing.T) {
 		delays []time.Duration
 	)
 	stream, err := NewEventStream(StreamOptions{
+		Binary:           filepath.Join("testdata", "hc"),
 		HeartbeatTimeout: 2 * time.Second,
 		ReconnectInitial: 5 * time.Millisecond,
 		ReconnectMax:     20 * time.Millisecond,
@@ -418,6 +426,7 @@ func TestEventStreamStableRunResetsBackoff(t *testing.T) {
 func TestEventStreamContextCancelCleansChild(t *testing.T) {
 	factory, dir := newHelperCommandFactory(t, "events-ctx-cancel")
 	stream, err := NewEventStream(StreamOptions{
+		Binary:           filepath.Join("testdata", "hc"),
 		HeartbeatTimeout: 2 * time.Second,
 		ReconnectInitial: 5 * time.Millisecond,
 		ReconnectMax:     20 * time.Millisecond,
@@ -483,6 +492,61 @@ func TestEventStreamMissingBinaryIsFatal(t *testing.T) {
 	}
 	if !errors.Is(err, exec.ErrNotFound) && !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Run() error = %v, want exec.ErrNotFound or os.ErrNotExist", err)
+	}
+}
+
+func TestEventStreamFallsBackWhenPATHMissing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script helper is Unix-only")
+	}
+	home := t.TempDir()
+	script := filepath.Join(home, ".local", "bin", "hc")
+	content := `#!/bin/sh
+printf '%s\n' '{"seq":1,"terminals":[]}'
+exec cat >/dev/null
+`
+	if err := os.MkdirAll(filepath.Dir(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("HOME", home)
+
+	stream, err := NewEventStream(StreamOptions{
+		Binary:           "hc",
+		HeartbeatTimeout: 2 * time.Second,
+		ReconnectInitial: 5 * time.Millisecond,
+		ReconnectMax:     20 * time.Millisecond,
+		StableAfter:      time.Hour,
+		NoJitter:         true,
+		Logger:           discardStreamLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := make(chan StreamMessage, 8)
+	done := make(chan error, 1)
+	go func() {
+		done <- stream.Run(ctx, func(msg StreamMessage) error {
+			ch <- msg
+			return nil
+		})
+	}()
+
+	snapshot := waitStreamMessage(t, ch, time.Second, func(msg StreamMessage) bool {
+		return msg.Kind == MessageSnapshot
+	})
+	if snapshot.Snapshot == nil || snapshot.Snapshot.Seq != 1 {
+		t.Fatalf("snapshot = %+v", snapshot.Snapshot)
+	}
+	cancel()
+	if err := waitRunDone(t, done, time.Second); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want context.Canceled", err)
 	}
 }
 
