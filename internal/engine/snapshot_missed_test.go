@@ -91,6 +91,7 @@ func TestSnapshotAndMissedAreSilentRebuilds(t *testing.T) {
 		t.Fatalf("last_activity after missed = %v, want %v", mainState.LastActivityAt, clock.Now())
 	}
 
+	mustHandle(t, engine, eventMessage(statusEvent("new-child", status("done"))))
 	clock.Advance(20 * time.Second)
 	done := statusWith("done", "", "完成", "已完成")
 	mustHandle(t, engine, eventMessage(statusEvent("main", done)))

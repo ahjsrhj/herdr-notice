@@ -9,6 +9,8 @@ scope = "local"
 min_working_seconds = 15
 subagent_stuck_timeout_minutes = 10
 stuck_cooldown_seconds = 300
+# 主 Agent 停止时若仍有运行中的子 Agent（含多级后代），暂缓完成通知。
+suppress_main_done_with_active_subagents = true
 
 [machines]
 # 仅在 scope = "all" 时生效；allow 为空表示不限制，deny 始终优先。

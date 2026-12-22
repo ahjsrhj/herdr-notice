@@ -37,12 +37,13 @@ type Engine struct {
 	stuckCooldown      time.Duration
 	stuckCheckInterval time.Duration
 
-	screenReader       ScreenReader
-	fetchScreenSummary bool
-	notifyOnIdle       bool
-	readTimeout        time.Duration
-	readLines          int
-	readMaxParallel    int
+	screenReader                        ScreenReader
+	fetchScreenSummary                  bool
+	notifyOnIdle                        bool
+	suppressMainDoneWithActiveSubagents bool
+	readTimeout                         time.Duration
+	readLines                           int
+	readMaxParallel                     int
 
 	activeLevel     bark.Level
 	urgentLevel     bark.Level
@@ -77,6 +78,7 @@ type trackedTerminal struct {
 	lastStatus    *hc.Status
 
 	workingSince        *time.Time
+	delegatedStartedAt  *time.Time
 	cycleActive         bool
 	cycleEligible       bool
 	cycleEndedAt        time.Time
@@ -257,33 +259,34 @@ func New(opts Options) (*Engine, error) {
 	}
 
 	e := &Engine{
-		cfg:                cfg,
-		stream:             stream,
-		notifier:           opts.Notifier,
-		clock:              clock,
-		logger:             logger,
-		localHost:          localHost,
-		scope:              scope,
-		allowMachines:      normalizeMachineSet(cfg.Machines.Allow),
-		denyMachines:       normalizeMachineSet(cfg.Machines.Deny),
-		minWorking:         time.Duration(cfg.MinWorkingSeconds) * time.Second,
-		stuckTimeout:       time.Duration(cfg.SubagentStuckTimeoutMinutes) * time.Minute,
-		stuckCooldown:      time.Duration(cfg.StuckCooldownSeconds) * time.Second,
-		stuckCheckInterval: checkInterval,
-		screenReader:       reader,
-		fetchScreenSummary: opts.FetchScreenSummary,
-		notifyOnIdle:       opts.NotifyOnIdle,
-		readTimeout:        readTimeout,
-		readLines:          readLines,
-		readMaxParallel:    readMaxParallel,
-		activeLevel:        activeLevel,
-		urgentLevel:        urgentLevel,
-		sound:              notif.Sound,
-		groupPrefix:        notif.GroupPrefix,
-		summaryMaxLines:    notif.SummaryMaxLines,
-		summaryMaxChars:    notif.SummaryMaxChars,
-		icon:               opts.Icon,
-		terminals:          make(map[string]*trackedTerminal),
+		cfg:                                 cfg,
+		stream:                              stream,
+		notifier:                            opts.Notifier,
+		clock:                               clock,
+		logger:                              logger,
+		localHost:                           localHost,
+		scope:                               scope,
+		allowMachines:                       normalizeMachineSet(cfg.Machines.Allow),
+		denyMachines:                        normalizeMachineSet(cfg.Machines.Deny),
+		minWorking:                          time.Duration(cfg.MinWorkingSeconds) * time.Second,
+		stuckTimeout:                        time.Duration(cfg.SubagentStuckTimeoutMinutes) * time.Minute,
+		stuckCooldown:                       time.Duration(cfg.StuckCooldownSeconds) * time.Second,
+		stuckCheckInterval:                  checkInterval,
+		screenReader:                        reader,
+		fetchScreenSummary:                  opts.FetchScreenSummary,
+		notifyOnIdle:                        opts.NotifyOnIdle,
+		suppressMainDoneWithActiveSubagents: cfg.SuppressMainDoneWithActiveSubagents,
+		readTimeout:                         readTimeout,
+		readLines:                           readLines,
+		readMaxParallel:                     readMaxParallel,
+		activeLevel:                         activeLevel,
+		urgentLevel:                         urgentLevel,
+		sound:                               notif.Sound,
+		groupPrefix:                         notif.GroupPrefix,
+		summaryMaxLines:                     notif.SummaryMaxLines,
+		summaryMaxChars:                     notif.SummaryMaxChars,
+		icon:                                opts.Icon,
+		terminals:                           make(map[string]*trackedTerminal),
 	}
 
 	if opts.FetchScreenSummary {
@@ -468,6 +471,7 @@ func (e *Engine) Snapshot() Snapshot {
 			CurrentStatus:       cloneStatus(t.currentStatus),
 			LastStatus:          cloneStatus(t.lastStatus),
 			WorkingSince:        cloneTime(t.workingSince),
+			DelegatedStartedAt:  cloneTime(t.delegatedStartedAt),
 			LastActivityAt:      t.lastActivityAt,
 			Lifecycle:           t.lifecycle,
 			Working:             t.cycleActive,
@@ -502,6 +506,7 @@ func (e *Engine) applySnapshotLocked(snapshot *hc.Snapshot, now time.Time) {
 				st.lifecycle = previous.lifecycle
 			}
 			st.cooldowns = pruneCooldowns(previous.cooldowns, now)
+			st.delegatedStartedAt = cloneTime(previous.delegatedStartedAt)
 		}
 		if record.Status != nil {
 			st.currentStatus = cloneStatus(record.Status)
@@ -513,6 +518,9 @@ func (e *Engine) applySnapshotLocked(snapshot *hc.Snapshot, now time.Time) {
 			}
 		}
 		st.observedState = statusFingerprint(st.currentStatus)
+		if st.terminated {
+			st.clearDelegatedStart()
+		}
 		next[record.Address] = st
 	}
 	e.terminals = next
@@ -656,27 +664,29 @@ func (e *Engine) applyStatusLocked(st *trackedTerminal, status *hc.Status, now t
 		if state == "idle" && !e.notifyOnIdle {
 			return nil
 		}
+		if e.suppressMainCompletion(st) {
+			return nil
+		}
 		duration, ok := st.cycleDuration()
 		if !ok || duration < e.minWorking {
 			return nil
 		}
 		st.alreadyNotifiedDone = true
+		kind := kindMainDone
+		fallback := "工作已完成，详情请在 herdr 中查看。"
 		if state == "idle" {
-			return []notificationCandidate{e.buildCandidate(
-				st,
-				kindMainIdle,
-				st.lastStatus,
-				"当前工作已结束并进入空闲状态。",
-				completionMessageID(st, kindMainIdle),
-			)}
+			kind = kindMainIdle
+			fallback = "当前工作已结束并进入空闲状态。"
 		}
-		return []notificationCandidate{e.buildCandidate(
+		candidate := e.buildCandidate(
 			st,
-			kindMainDone,
+			kind,
 			st.lastStatus,
-			"工作已完成，详情请在 herdr 中查看。",
-			completionMessageID(st, kindMainDone),
-		)}
+			fallback,
+			completionMessageID(st, kind),
+		)
+		st.clearDelegatedStart()
+		return []notificationCandidate{candidate}
 
 	case "blocked":
 		st.endCycle(now)
@@ -854,6 +864,7 @@ func (e *Engine) handleFinishedLocked(event *hc.Event, now time.Time) []notifica
 	st.currentStatus = nil
 	st.observedState = "terminated"
 	st.cooldowns = make(map[string]time.Time)
+	defer st.clearDelegatedStart()
 
 	reason := stringValue(event.Data.Reason)
 	killed, abnormal, normal := classifyExit(reason, event.Data.ExitCode, event.Data.Signal)
@@ -886,6 +897,9 @@ func (e *Engine) handleFinishedLocked(event *hc.Event, now time.Time) []notifica
 			if state == "blocked" || state == "error" {
 				return nil
 			}
+		}
+		if e.suppressMainCompletion(st) {
+			return nil
 		}
 		duration, ok := st.cycleDuration()
 		if !ok || duration < e.minWorking {
@@ -932,6 +946,7 @@ func (e *Engine) handleLostLocked(event *hc.Event, now time.Time) []notification
 	st.currentStatus = nil
 	st.observedState = "terminated"
 	st.cooldowns = make(map[string]time.Time)
+	st.clearDelegatedStart()
 	if strings.EqualFold(strings.TrimSpace(stringValue(event.Data.Reason)), "killed") {
 		return nil
 	}
@@ -1042,6 +1057,110 @@ func (e *Engine) ensureTrackedLocked(key string, now time.Time) *trackedTerminal
 	}
 	e.terminals[key] = st
 	return st
+}
+
+type terminalIdentity struct {
+	machine string
+	address string
+}
+
+func (e *Engine) suppressMainCompletion(st *trackedTerminal) bool {
+	if !e.suppressMainDoneWithActiveSubagents || !e.hasActiveSubagentsLocked(st.key) {
+		return false
+	}
+	st.retainDelegatedStart()
+	return true
+}
+
+func (e *Engine) hasActiveSubagents(parentAddr string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.hasActiveSubagentsLocked(parentAddr)
+}
+
+func (e *Engine) hasActiveSubagentsLocked(parentAddr string) bool {
+	target := e.addressIdentity(parentAddr)
+	for key, terminal := range e.terminals {
+		if e.addressIdentity(key) == target {
+			continue
+		}
+		if !e.isDescendantOf(terminal, target) {
+			continue
+		}
+		if !terminalIsStopped(terminal) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) isDescendantOf(terminal *trackedTerminal, target terminalIdentity) bool {
+	visited := make(map[terminalIdentity]struct{})
+	for current := terminal; current != nil; {
+		currentID := e.addressIdentity(current.key)
+		if _, seen := visited[currentID]; seen {
+			return false
+		}
+		visited[currentID] = struct{}{}
+		if current.parent == "" {
+			return false
+		}
+		parentID := e.parentIdentity(current)
+		if parentID == target {
+			return true
+		}
+		current = e.findTerminalByIdentity(parentID)
+	}
+	return false
+}
+
+func (e *Engine) addressIdentity(address string) terminalIdentity {
+	address = strings.TrimSpace(address)
+	machine, _ := e.machineFor(address)
+	base := address
+	if slash := strings.Index(address, "/"); slash >= 0 {
+		base = address[slash+1:]
+	}
+	return terminalIdentity{
+		machine: normalizeMachine(machine),
+		address: strings.TrimSpace(base),
+	}
+}
+
+func (e *Engine) parentIdentity(terminal *trackedTerminal) terminalIdentity {
+	parent := strings.TrimSpace(terminal.parent)
+	if strings.Contains(parent, "/") {
+		return e.addressIdentity(parent)
+	}
+	machine := normalizeMachine(terminal.machine)
+	if machine == "" {
+		machine = normalizeMachine(e.localHost)
+	}
+	return terminalIdentity{machine: machine, address: parent}
+}
+
+func (e *Engine) findTerminalByIdentity(identity terminalIdentity) *trackedTerminal {
+	for key, terminal := range e.terminals {
+		if e.addressIdentity(key) == identity {
+			return terminal
+		}
+	}
+	return nil
+}
+
+func terminalIsStopped(terminal *trackedTerminal) bool {
+	if terminal.terminated {
+		return true
+	}
+	if terminal.currentStatus == nil {
+		return false
+	}
+	switch normalizeState(terminal.currentStatus.State) {
+	case "done", "idle":
+		return true
+	default:
+		return false
+	}
 }
 
 func (e *Engine) newTerminalState(record hc.Terminal, now time.Time) *trackedTerminal {
@@ -1246,14 +1365,38 @@ func (st *trackedTerminal) endCycle(now time.Time) {
 	st.cycleEndedAt = now
 }
 
-func (st *trackedTerminal) cycleDuration() (time.Duration, bool) {
+func (st *trackedTerminal) retainDelegatedStart() {
 	if st.workingSince == nil {
+		return
+	}
+	if st.delegatedStartedAt == nil || st.workingSince.Before(*st.delegatedStartedAt) {
+		st.delegatedStartedAt = cloneTime(st.workingSince)
+	}
+}
+
+func (st *trackedTerminal) clearDelegatedStart() {
+	st.delegatedStartedAt = nil
+}
+
+func (st *trackedTerminal) completionStart() *time.Time {
+	if st.delegatedStartedAt == nil {
+		return st.workingSince
+	}
+	if st.workingSince == nil || st.delegatedStartedAt.Before(*st.workingSince) {
+		return st.delegatedStartedAt
+	}
+	return st.workingSince
+}
+
+func (st *trackedTerminal) cycleDuration() (time.Duration, bool) {
+	start := st.completionStart()
+	if start == nil {
 		return 0, false
 	}
 	if st.cycleEndedAt.IsZero() {
 		return 0, false
 	}
-	return st.cycleEndedAt.Sub(*st.workingSince), true
+	return st.cycleEndedAt.Sub(*start), true
 }
 
 func cooldownKey(role Role, observed string) string {
@@ -1317,8 +1460,8 @@ func preferredStatus(st *trackedTerminal) *hc.Status {
 
 func completionMessageID(st *trackedTerminal, kind notificationKind) string {
 	var start int64
-	if st.workingSince != nil {
-		start = st.workingSince.UnixNano()
+	if completionStart := st.completionStart(); completionStart != nil {
+		start = completionStart.UnixNano()
 	}
 	return fmt.Sprintf("%s:%d:%s:%d", st.key, st.lifecycle, kind, start)
 }

@@ -34,6 +34,9 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.MinWorkingSeconds != 15 || cfg.SubagentStuckTimeoutMinutes != 10 || cfg.StuckCooldownSeconds != 300 {
 		t.Fatalf("unexpected rule defaults: %+v", cfg)
 	}
+	if !cfg.SuppressMainDoneWithActiveSubagents {
+		t.Fatal("SuppressMainDoneWithActiveSubagents = false, want true")
+	}
 	if cfg.HC.Binary != "hc" || cfg.HCBin() != "hc" {
 		t.Fatalf("HC binary = %q / %q, want hc", cfg.HC.Binary, cfg.HCBin())
 	}
@@ -72,6 +75,9 @@ func TestExampleConfigLoads(t *testing.T) {
 	if cfg.SchemaVersion != 1 || cfg.Scope != ScopeLocal {
 		t.Fatalf("unexpected example config: %+v", cfg)
 	}
+	if !cfg.SuppressMainDoneWithActiveSubagents {
+		t.Fatal("example suppress_main_done_with_active_subagents = false, want true")
+	}
 	if len(cfg.Bark.Endpoints) != 2 {
 		t.Fatalf("example endpoints = %d, want 2", len(cfg.Bark.Endpoints))
 	}
@@ -80,6 +86,79 @@ func TestExampleConfigLoads(t *testing.T) {
 	}
 	if cfg.Bark.Endpoints[1].Name != "self-hosted" || cfg.Bark.Endpoints[1].Enabled {
 		t.Fatalf("unexpected self-hosted endpoint: %+v", cfg.Bark.Endpoints[1])
+	}
+}
+
+func TestLoadLegacyConfigDefaultsSuppressMainDoneToTrue(t *testing.T) {
+	text := `
+schema_version = 1
+scope = "local"
+min_working_seconds = 15
+subagent_stuck_timeout_minutes = 10
+stuck_cooldown_seconds = 300
+
+[hc]
+binary = "hc"
+heartbeat_timeout_seconds = 45
+reconnect_initial_seconds = 1
+reconnect_max_seconds = 30
+read_lines = 15
+read_timeout_seconds = 2
+read_max_parallel = 4
+
+[notification]
+active_level = "active"
+urgent_level = "timeSensitive"
+group_prefix = "herdr-notice"
+summary_max_lines = 3
+summary_max_chars = 280
+
+[delivery]
+timeout_seconds = 10
+queue_capacity = 256
+max_attempts = 8
+initial_backoff_seconds = 1
+max_backoff_seconds = 60
+
+[[bark.endpoints]]
+name = "primary"
+server = "https://api.day.app"
+device_key = "key"
+enabled = true
+`
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.SuppressMainDoneWithActiveSubagents {
+		t.Fatal("legacy config missing suppress_main_done_with_active_subagents loaded false, want true")
+	}
+}
+
+func TestLoadSuppressMainDoneWithActiveSubagentsFalse(t *testing.T) {
+	cfg := validConfig()
+	cfg.SuppressMainDoneWithActiveSubagents = false
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "suppress_main_done_with_active_subagents = false") {
+		t.Fatalf("saved config does not contain explicit false value:\n%s", data)
+	}
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if got.SuppressMainDoneWithActiveSubagents {
+		t.Fatal("explicit false suppress_main_done_with_active_subagents loaded true")
 	}
 }
 

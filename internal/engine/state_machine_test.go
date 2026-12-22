@@ -608,6 +608,9 @@ func TestNewUsesDocumentedDefaultsForZeroConfig(t *testing.T) {
 	if engine.stuckCooldown != 300*time.Second {
 		t.Fatalf("stuckCooldown = %v, want 300s", engine.stuckCooldown)
 	}
+	if !engine.suppressMainDoneWithActiveSubagents {
+		t.Fatal("suppressMainDoneWithActiveSubagents = false, want true")
+	}
 }
 
 func TestNoticePolicyOverrides(t *testing.T) {

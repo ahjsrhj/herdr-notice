@@ -23,17 +23,18 @@ const (
 
 // Config is the on-disk configuration for herdr-notice.
 type Config struct {
-	SchemaVersion               int                `toml:"schema_version"`
-	MachineName                 string             `toml:"machine_name"`
-	Scope                       string             `toml:"scope"`
-	MinWorkingSeconds           int                `toml:"min_working_seconds"`
-	SubagentStuckTimeoutMinutes int                `toml:"subagent_stuck_timeout_minutes"`
-	StuckCooldownSeconds        int                `toml:"stuck_cooldown_seconds"`
-	Machines                    MachinesConfig     `toml:"machines"`
-	HC                          HCConfig           `toml:"hc"`
-	Notification                NotificationConfig `toml:"notification"`
-	Delivery                    DeliveryConfig     `toml:"delivery"`
-	Bark                        BarkConfig         `toml:"bark"`
+	SchemaVersion                       int                `toml:"schema_version"`
+	MachineName                         string             `toml:"machine_name"`
+	Scope                               string             `toml:"scope"`
+	MinWorkingSeconds                   int                `toml:"min_working_seconds"`
+	SubagentStuckTimeoutMinutes         int                `toml:"subagent_stuck_timeout_minutes"`
+	StuckCooldownSeconds                int                `toml:"stuck_cooldown_seconds"`
+	SuppressMainDoneWithActiveSubagents bool               `toml:"suppress_main_done_with_active_subagents"`
+	Machines                            MachinesConfig     `toml:"machines"`
+	HC                                  HCConfig           `toml:"hc"`
+	Notification                        NotificationConfig `toml:"notification"`
+	Delivery                            DeliveryConfig     `toml:"delivery"`
+	Bark                                BarkConfig         `toml:"bark"`
 }
 
 type MachinesConfig struct {
@@ -117,12 +118,13 @@ func (e *ValidationErrors) Unwrap() []error {
 // empty because a valid runtime configuration needs at least one enabled key.
 func DefaultConfig() Config {
 	return Config{
-		SchemaVersion:               CurrentSchemaVersion,
-		MachineName:                 "",
-		Scope:                       ScopeLocal,
-		MinWorkingSeconds:           15,
-		SubagentStuckTimeoutMinutes: 10,
-		StuckCooldownSeconds:        300,
+		SchemaVersion:                       CurrentSchemaVersion,
+		MachineName:                         "",
+		Scope:                               ScopeLocal,
+		MinWorkingSeconds:                   15,
+		SubagentStuckTimeoutMinutes:         10,
+		StuckCooldownSeconds:                300,
+		SuppressMainDoneWithActiveSubagents: true,
 		Machines: MachinesConfig{
 			Allow: []string{},
 			Deny:  []string{},
@@ -174,7 +176,7 @@ func Load(path string) (Config, error) {
 }
 
 func decode(data []byte) (Config, error) {
-	var cfg Config
+	cfg := Config{SuppressMainDoneWithActiveSubagents: true}
 	md, err := toml.NewDecoder(bytes.NewReader(data)).Decode(&cfg)
 	if err != nil {
 		return Config{}, fmt.Errorf("config: decode TOML: %w", err)

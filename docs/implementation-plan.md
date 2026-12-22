@@ -180,6 +180,7 @@ hc events --json
 | `current_status` | 当前 status；清空事件后为 `nil` |
 | `last_status` | 最近一次非清空 status，清空事件不得覆盖 |
 | `working_since` | 最近一次进入 `working` 的时间；清空事件不得清零 |
+| `delegated_started_at` | 主 Agent 因仍有活跃后代而暂缓完成通知时保留的最早 `working_since`；最终完成通知发出、主终端退出或移除后清空 |
 | `last_activity` | 最近一次非心跳终端事件时间 |
 | `lifecycle` | `created`/`restarted` 递增的生命周期编号 |
 | `terminated` | 已因 finished、lost 或异常退出结束 |
@@ -223,6 +224,8 @@ hc events --json
 
 最短阈值由 `min_working_seconds` 控制，默认 15，允许设为 0。`working_since` 在首次进入 `working` 时设置；清空 status、`turn`、`title`、`labels` 和心跳都不能重置它。只有离开工作周期并再次进入 `working` 才创建新的工作周期。
 
+当 `suppress_main_done_with_active_subagents = true`（默认）时，主 Agent 的 `working -> done`、启用 `notify_on_idle` 时的 `working -> idle` 以及正常 `finished` 补报都要先检查其所有后代终端（沿 `parent` 链递归，兼容 `scope = "all"` 下的 `machine/` 前缀）。只要存在仍活跃的后代——未被移除、状态不是 `finished`，且 `status` 为空或状态为 `working`、`blocked`、`error`——就抑制本次完成通知，并把本次 `working_since` 保留到 `delegated_started_at`（已有更早值时不覆盖）。子 Agent 汇报唤醒主 Agent 后，即使最后一轮收尾不足 `min_working_seconds`，最终完成通知仍按 `delegated_started_at` 计算总耗时；发出最终完成通知或主终端退出/移除后清空该字段。主 Agent 的 `blocked`、`error`、异常退出和 `lost` 不受此抑制影响。
+
 ### 5.5 清空 status 与 `finished` 的合并判定
 
 这是状态机最容易出错的路径，必须单独测试：
@@ -235,6 +238,8 @@ hc events --json
    - 缓存为 `blocked` 或 `error`：即时通知已在进入该状态时处理，不额外发“完成”通知。
    - 没有工作周期或从未观察到 agent status：不发完成通知。
 4. 发过完成通知后把该终端标为已结束；重复 `finished`、随后 `removed` 不得再次通知。
+
+完成判定若发现仍有活跃后代，则先按 5.4 的规则抑制并记录 `delegated_started_at`，不得设置 `already_notified_done`；待后代全部停止后，下一次主 Agent 完成判定才可发出最终通知。
 
 ### 5.6 子 agent 规则
 
@@ -399,6 +404,7 @@ scope = "local"
 min_working_seconds = 15
 subagent_stuck_timeout_minutes = 10
 stuck_cooldown_seconds = 300
+suppress_main_done_with_active_subagents = true
 
 [machines]
 # 仅在 scope = "all" 时生效；allow 为空表示不限制，deny 始终优先。

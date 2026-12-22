@@ -135,6 +135,7 @@ type TerminalSnapshot struct {
 	CurrentStatus       *hc.Status        `json:"current_status,omitempty"`
 	LastStatus          *hc.Status        `json:"last_status,omitempty"`
 	WorkingSince        *time.Time        `json:"working_since,omitempty"`
+	DelegatedStartedAt  *time.Time        `json:"delegated_started_at,omitempty"`
 	LastActivityAt      time.Time         `json:"last_activity_at"`
 	Lifecycle           uint64            `json:"lifecycle"`
 	Working             bool              `json:"working"`
