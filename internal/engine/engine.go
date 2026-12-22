@@ -497,6 +497,7 @@ func (e *Engine) Close() error {
 
 func (e *Engine) applySnapshotLocked(snapshot *hc.Snapshot, now time.Time) {
 	next := make(map[string]*trackedTerminal, len(snapshot.Terminals))
+	snapshotStarts := make(map[string]time.Time, len(snapshot.Terminals))
 	for i := range snapshot.Terminals {
 		record := snapshot.Terminals[i]
 		if record.Address == "" || !e.includeAddress(record.Address) {
@@ -527,8 +528,45 @@ func (e *Engine) applySnapshotLocked(snapshot *hc.Snapshot, now time.Time) {
 			st.clearDelegatedStart()
 		}
 		next[record.Address] = st
+		snapshotStarts[record.Address] = snapshotTerminalStart(record, now)
 	}
 	e.terminals = next
+	if e.suppressMainDoneWithActiveSubagents {
+		e.restoreDelegatedStartsLocked(snapshotStarts)
+	}
+}
+
+func (e *Engine) restoreDelegatedStartsLocked(snapshotStarts map[string]time.Time) {
+	for _, parent := range e.terminals {
+		if parent.terminated || parent.role == RoleSubagent {
+			continue
+		}
+		descendants := e.activeDescendantsLocked(parent.key)
+		if len(descendants) == 0 {
+			continue
+		}
+		earliest, ok := snapshotStarts[descendants[0].key]
+		if !ok {
+			continue
+		}
+		for _, descendant := range descendants[1:] {
+			start, ok := snapshotStarts[descendant.key]
+			if ok && start.Before(earliest) {
+				earliest = start
+			}
+		}
+		parent.retainDelegatedStartAt(earliest)
+	}
+}
+
+func snapshotTerminalStart(record hc.Terminal, now time.Time) time.Time {
+	if record.CreatedMS > 0 {
+		return time.UnixMilli(int64(record.CreatedMS))
+	}
+	if record.StatusMS != nil && *record.StatusMS > 0 {
+		return time.UnixMilli(int64(*record.StatusMS))
+	}
+	return now
 }
 
 func (e *Engine) handleEventLocked(event *hc.Event, now time.Time) []notificationCandidate {
@@ -1097,7 +1135,12 @@ func (e *Engine) hasActiveSubagents(parentAddr string) bool {
 }
 
 func (e *Engine) hasActiveSubagentsLocked(parentAddr string) bool {
+	return len(e.activeDescendantsLocked(parentAddr)) > 0
+}
+
+func (e *Engine) activeDescendantsLocked(parentAddr string) []*trackedTerminal {
 	target := e.addressIdentity(parentAddr)
+	var descendants []*trackedTerminal
 	for key, terminal := range e.terminals {
 		if e.addressIdentity(key) == target {
 			continue
@@ -1106,10 +1149,10 @@ func (e *Engine) hasActiveSubagentsLocked(parentAddr string) bool {
 			continue
 		}
 		if !terminalIsStopped(terminal) {
-			return true
+			descendants = append(descendants, terminal)
 		}
 	}
-	return false
+	return descendants
 }
 
 func (e *Engine) isDescendantOf(terminal *trackedTerminal, target terminalIdentity) bool {
@@ -1402,8 +1445,12 @@ func (st *trackedTerminal) retainDelegatedStart() {
 	if st.workingSince == nil {
 		return
 	}
-	if st.delegatedStartedAt == nil || st.workingSince.Before(*st.delegatedStartedAt) {
-		st.delegatedStartedAt = cloneTime(st.workingSince)
+	st.retainDelegatedStartAt(*st.workingSince)
+}
+
+func (st *trackedTerminal) retainDelegatedStartAt(start time.Time) {
+	if st.delegatedStartedAt == nil || start.Before(*st.delegatedStartedAt) {
+		st.delegatedStartedAt = cloneTime(&start)
 	}
 }
 

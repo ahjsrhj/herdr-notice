@@ -361,7 +361,7 @@ func TestMainUrgentNotificationsIgnoreActiveSubagents(t *testing.T) {
 			if state.Terminated != tt.wantTerminated {
 				t.Fatalf("terminated = %v, want %v", state.Terminated, tt.wantTerminated)
 			}
-			if state.DelegatedStartedAt != nil {
+			if state.Terminated && state.DelegatedStartedAt != nil {
 				t.Fatalf("delegated_started_at = %v, want nil", state.DelegatedStartedAt)
 			}
 		})
@@ -511,5 +511,216 @@ func TestDelegatedStartedAtSurvivesSnapshotRebuild(t *testing.T) {
 	}
 	if !strings.Contains(notes[0].MessageID, fmt.Sprintf(":%d", start.UnixNano())) {
 		t.Fatalf("message ID = %q, want delegated start %d", notes[0].MessageID, start.UnixNano())
+	}
+}
+
+func TestSnapshotRestoresDelegatedStartAfterDaemonRestart(t *testing.T) {
+	cfg := testConfig()
+	notifier := newFakeNotifier()
+	clock := newFakeClock(testBaseTime)
+	engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})
+
+	main := liveTerminal("main")
+	main.Reported = true
+	main.Status = status("done")
+	child := subagentTerminal("child", "main", status("working"))
+	childStart := testBaseTime.Add(-5 * time.Minute)
+	child.CreatedMS = uint64(childStart.UnixMilli())
+
+	mustHandle(t, engine, snapshotMessage(main, child))
+	if got := notifier.count(); got != 0 {
+		t.Fatalf("initial restart snapshot notifications = %d, want 0", got)
+	}
+	state := findSnapshot(t, engine.Snapshot(), "main")
+	if state.DelegatedStartedAt == nil || !state.DelegatedStartedAt.Equal(childStart) {
+		t.Fatalf("delegated_started_at = %v, want %v", state.DelegatedStartedAt, childStart)
+	}
+
+	mustHandle(t, engine, eventMessage(statusEvent("child", status("done"))))
+	mustHandle(t, engine, eventMessage(removedEvent("child")))
+	mustHandle(t, engine, eventMessage(statusEvent("main", status("working"))))
+	clock.Advance(5 * time.Second)
+	mustHandle(t, engine, eventMessage(statusEvent("main", status("done"))))
+
+	notes := notifier.snapshot()
+	if len(notes) != 1 {
+		t.Fatalf("completion after restored delegation = %d, want 1", len(notes))
+	}
+	if elapsed := clock.Now().Sub(childStart); elapsed < 5*time.Minute {
+		t.Fatalf("completion elapsed = %v, want at least 5m", elapsed)
+	}
+	if !strings.Contains(notes[0].MessageID, fmt.Sprintf(":%d", childStart.UnixNano())) {
+		t.Fatalf("message ID = %q, want delegated start %d", notes[0].MessageID, childStart.UnixNano())
+	}
+	if state := findSnapshot(t, engine.Snapshot(), "main"); state.DelegatedStartedAt != nil {
+		t.Fatalf("delegated_started_at after completion = %v, want nil", state.DelegatedStartedAt)
+	}
+
+	mustHandle(t, engine, eventMessage(statusEvent("main", status("working"))))
+	clock.Advance(3 * time.Second)
+	mustHandle(t, engine, eventMessage(statusEvent("main", status("done"))))
+	if got := notifier.count(); got != 1 {
+		t.Fatalf("short standalone completion notifications = %d, want 1", got)
+	}
+}
+
+func TestSnapshotDoesNotRestoreDelegatedStartFromStoppedSubagents(t *testing.T) {
+	tests := []struct {
+		name   string
+		status *hc.Status
+		state  string
+	}{
+		{name: "done", status: status("done")},
+		{name: "idle", status: status("idle")},
+		{name: "finished", status: status("working"), state: "finished"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testConfig()
+			notifier := newFakeNotifier()
+			clock := newFakeClock(testBaseTime)
+			engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})
+
+			main := liveTerminal("main")
+			main.Reported = true
+			main.Status = status("done")
+			child := subagentTerminal("child", "main", tt.status)
+			child.State = tt.state
+			child.CreatedMS = uint64(testBaseTime.Add(-5 * time.Minute).UnixMilli())
+
+			mustHandle(t, engine, snapshotMessage(main, child))
+			if state := findSnapshot(t, engine.Snapshot(), "main"); state.DelegatedStartedAt != nil {
+				t.Fatalf("delegated_started_at = %v, want nil", state.DelegatedStartedAt)
+			}
+
+			mustHandle(t, engine, eventMessage(statusEvent("main", status("working"))))
+			clock.Advance(3 * time.Second)
+			mustHandle(t, engine, eventMessage(statusEvent("main", status("done"))))
+			if got := notifier.count(); got != 0 {
+				t.Fatalf("short completion notifications = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestSnapshotRestoresEarliestDelegatedStartFromGrandchild(t *testing.T) {
+	cfg := testConfig()
+	notifier := newFakeNotifier()
+	engine := mustNewEngine(t, cfg, Options{Notifier: notifier})
+
+	main := liveTerminal("main")
+	main.Reported = true
+	main.Status = status("done")
+	child := subagentTerminal("child", "main", status("working"))
+	child.CreatedMS = uint64(testBaseTime.Add(-3 * time.Minute).UnixMilli())
+	grandchild := subagentTerminal("grandchild", "child", status("working"))
+	earliest := testBaseTime.Add(-7 * time.Minute)
+	grandchild.CreatedMS = uint64(earliest.UnixMilli())
+	unrelated := subagentTerminal("unrelated", "other", status("working"))
+	unrelated.CreatedMS = uint64(testBaseTime.Add(-20 * time.Minute).UnixMilli())
+
+	mustHandle(t, engine, snapshotMessage(main, child, grandchild, unrelated))
+	if got := notifier.count(); got != 0 {
+		t.Fatalf("snapshot notifications = %d, want 0", got)
+	}
+	state := findSnapshot(t, engine.Snapshot(), "main")
+	if state.DelegatedStartedAt == nil || !state.DelegatedStartedAt.Equal(earliest) {
+		t.Fatalf("delegated_started_at = %v, want %v", state.DelegatedStartedAt, earliest)
+	}
+}
+
+func TestSnapshotDelegatedStartTimestampFallbacks(t *testing.T) {
+	statusStart := testBaseTime.Add(-6 * time.Minute)
+	createdStart := testBaseTime.Add(-4 * time.Minute)
+	tests := []struct {
+		name      string
+		createdMS uint64
+		statusMS  *uint64
+		want      time.Time
+	}{
+		{
+			name:      "created_ms wins",
+			createdMS: uint64(createdStart.UnixMilli()),
+			statusMS:  ptr(uint64(statusStart.UnixMilli())),
+			want:      createdStart,
+		},
+		{
+			name:     "status_ms fallback",
+			statusMS: ptr(uint64(statusStart.UnixMilli())),
+			want:     statusStart,
+		},
+		{
+			name: "snapshot time fallback",
+			want: testBaseTime,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testConfig()
+			engine := mustNewEngine(t, cfg, Options{})
+			main := liveTerminal("main")
+			main.Reported = true
+			main.Status = status("done")
+			child := subagentTerminal("child", "main", status("working"))
+			child.CreatedMS = tt.createdMS
+			child.StatusMS = tt.statusMS
+
+			mustHandle(t, engine, snapshotMessage(main, child))
+			state := findSnapshot(t, engine.Snapshot(), "main")
+			if state.DelegatedStartedAt == nil || !state.DelegatedStartedAt.Equal(tt.want) {
+				t.Fatalf("delegated_started_at = %v, want %v", state.DelegatedStartedAt, tt.want)
+			}
+		})
+	}
+}
+
+func TestSnapshotRestoresDelegatedStartWithScopeAllMachinePrefixes(t *testing.T) {
+	cfg := testConfig()
+	cfg.Scope = config.ScopeAll
+	cfg.MachineName = "center"
+	engine := mustNewEngine(t, cfg, Options{})
+
+	main := liveTerminal("devbox/t-main")
+	main.Reported = true
+	main.Status = status("done")
+	child := subagentTerminal("devbox/t-child", "t-main", status("working"))
+	grandchild := subagentTerminal("devbox/t-grandchild", "devbox/t-child", status("working"))
+	earliest := testBaseTime.Add(-8 * time.Minute)
+	child.CreatedMS = uint64(testBaseTime.Add(-2 * time.Minute).UnixMilli())
+	grandchild.CreatedMS = uint64(earliest.UnixMilli())
+
+	mustHandle(t, engine, snapshotMessage(main, child, grandchild))
+	state := findSnapshot(t, engine.Snapshot(), "devbox/t-main")
+	if state.DelegatedStartedAt == nil || !state.DelegatedStartedAt.Equal(earliest) {
+		t.Fatalf("delegated_started_at = %v, want %v", state.DelegatedStartedAt, earliest)
+	}
+}
+
+func TestSnapshotDoesNotRestoreDelegatedStartWhenSuppressionDisabled(t *testing.T) {
+	cfg := testConfig()
+	cfg.SuppressMainDoneWithActiveSubagents = false
+	notifier := newFakeNotifier()
+	clock := newFakeClock(testBaseTime)
+	engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})
+
+	main := liveTerminal("main")
+	main.Reported = true
+	main.Status = status("done")
+	child := subagentTerminal("child", "main", status("working"))
+	child.CreatedMS = uint64(testBaseTime.Add(-5 * time.Minute).UnixMilli())
+
+	mustHandle(t, engine, snapshotMessage(main, child))
+	if state := findSnapshot(t, engine.Snapshot(), "main"); state.DelegatedStartedAt != nil {
+		t.Fatalf("delegated_started_at = %v, want nil", state.DelegatedStartedAt)
+	}
+
+	mustHandle(t, engine, eventMessage(removedEvent("child")))
+	mustHandle(t, engine, eventMessage(statusEvent("main", status("working"))))
+	clock.Advance(3 * time.Second)
+	mustHandle(t, engine, eventMessage(statusEvent("main", status("done"))))
+	if got := notifier.count(); got != 0 {
+		t.Fatalf("short completion notifications = %d, want 0", got)
 	}
 }
