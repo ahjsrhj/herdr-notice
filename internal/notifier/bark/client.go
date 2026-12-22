@@ -421,7 +421,9 @@ func (c *Client) pop() (queuedNotification, bool) {
 
 func (c *Client) deliverToEndpoints(ctx context.Context, n Notification) error {
 	if len(c.enabled) == 0 {
-		return errors.New("bark: no enabled endpoints")
+		err := errors.New("bark: no enabled endpoints")
+		c.logDeliveryAudit(n, err)
+		return err
 	}
 	results := make([]error, len(c.enabled))
 	if c.opts.EndpointMode == EndpointsSequential {
@@ -439,7 +441,33 @@ func (c *Client) deliverToEndpoints(ctx context.Context, n Notification) error {
 		}
 		wg.Wait()
 	}
-	return errors.Join(results...)
+	err := errors.Join(results...)
+	c.logDeliveryAudit(n, err)
+	return err
+}
+
+func (c *Client) logDeliveryAudit(n Notification, err error) {
+	result := "sent"
+	if err != nil {
+		result = "failed"
+	}
+	attrs := []any{
+		"message_id", n.MessageID,
+		"title", n.Title,
+		"level", n.Level,
+		"result", result,
+	}
+	if audit := n.Audit; audit != nil {
+		attrs = append(attrs,
+			"terminal", audit.Terminal,
+			"kind", audit.Kind,
+			"state", audit.State,
+			"silent_age", audit.SilentAge.String(),
+			"last_activity_age", audit.LastActivityAge.String(),
+			"trigger_reason", audit.TriggerReason,
+		)
+	}
+	c.logger.Info("notification delivery audit", attrs...)
 }
 
 func (c *Client) deliverEndpointWithLog(ctx context.Context, ep Endpoint, n Notification) error {

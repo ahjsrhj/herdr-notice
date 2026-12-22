@@ -215,6 +215,9 @@ func TestRunGracefulShutdownDrainsInOrder(t *testing.T) {
 	if gotOptions.Notifier == nil {
 		t.Fatal("engine Notifier = nil")
 	}
+	if gotOptions.ScreenReader == nil {
+		t.Fatal("engine ScreenReader = nil, want production hc reader")
+	}
 }
 
 func TestRunMissingConfigShowsInitHint(t *testing.T) {

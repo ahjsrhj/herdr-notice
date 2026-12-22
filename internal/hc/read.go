@@ -2,6 +2,8 @@ package hc
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -17,6 +19,10 @@ const (
 	DefaultSummaryMaxChars = 280
 )
 
+// ErrTerminalNotFound marks a terminal that hc no longer has available,
+// including terminals that have already exited and been reclaimed.
+var ErrTerminalNotFound = errors.New("hc terminal not found")
+
 type ReadOptions struct {
 	Timeout        time.Duration
 	MaxLines       int
@@ -31,6 +37,44 @@ func ReadScreenSummary(ctx context.Context, hcBin, addr string, lines int) (stri
 }
 
 func ReadScreenSummaryWithOptions(ctx context.Context, hcBin, addr string, lines int, opts ReadOptions) (string, error) {
+	maxLines := opts.MaxLines
+	if maxLines <= 0 {
+		maxLines = DefaultSummaryMaxLines
+	}
+	maxChars := opts.MaxChars
+	if maxChars <= 0 {
+		maxChars = DefaultSummaryMaxChars
+	}
+	raw, err := readScreenRaw(ctx, hcBin, addr, lines, opts.Timeout, opts.CommandContext)
+	if err != nil {
+		return "", err
+	}
+	return SummarizeScreen(StripANSI(raw), maxLines, maxChars), nil
+}
+
+// ReadScreenSnapshot runs `hc read <addr> --lines N` and returns the complete
+// readable screen with ANSI escapes removed and line endings/trailing
+// whitespace normalized. Unlike ReadScreenSummary, it does not apply the
+// notification body's line or character limits.
+func ReadScreenSnapshot(ctx context.Context, hcBin, addr string, lines int) (string, error) {
+	return ReadScreenSnapshotWithOptions(ctx, hcBin, addr, lines, ReadOptions{})
+}
+
+func ReadScreenSnapshotWithOptions(ctx context.Context, hcBin, addr string, lines int, opts ReadOptions) (string, error) {
+	raw, err := readScreenRaw(ctx, hcBin, addr, lines, opts.Timeout, opts.CommandContext)
+	if err != nil {
+		return "", err
+	}
+	return NormalizeScreenSnapshot(raw), nil
+}
+
+func readScreenRaw(
+	ctx context.Context,
+	hcBin, addr string,
+	lines int,
+	timeout time.Duration,
+	commandContext func(ctx context.Context, name string, args ...string) *exec.Cmd,
+) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -41,19 +85,9 @@ func ReadScreenSummaryWithOptions(ctx context.Context, hcBin, addr string, lines
 	if lines <= 0 {
 		lines = DefaultReadLines
 	}
-	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = DefaultReadTimeout
 	}
-	maxLines := opts.MaxLines
-	if maxLines <= 0 {
-		maxLines = DefaultSummaryMaxLines
-	}
-	maxChars := opts.MaxChars
-	if maxChars <= 0 {
-		maxChars = DefaultSummaryMaxChars
-	}
-	commandContext := opts.CommandContext
 	if commandContext == nil {
 		commandContext = exec.CommandContext
 	}
@@ -73,13 +107,63 @@ func ReadScreenSummaryWithOptions(ctx context.Context, hcBin, addr string, lines
 			return "", fmt.Errorf("hc read %q: %w", addr, readCtx.Err())
 		}
 		detail := sanitizeErrorText(stderr.String())
+		if isTerminalNotFoundDetail(detail) {
+			if detail != "" {
+				return "", fmt.Errorf("hc read %q: %w: %s", addr, ErrTerminalNotFound, detail)
+			}
+			return "", fmt.Errorf("hc read %q: %w", addr, ErrTerminalNotFound)
+		}
 		if detail != "" {
 			return "", fmt.Errorf("hc read %q: %w: %s", addr, err, detail)
 		}
 		return "", fmt.Errorf("hc read %q: %w", addr, err)
 	}
 
-	return SummarizeScreen(StripANSI(stdout.String()), maxLines, maxChars), nil
+	return stdout.String(), nil
+}
+
+// IsTerminalNotFound reports whether an hc read error means the terminal is no
+// longer present (not found, exited, or otherwise unavailable).
+func IsTerminalNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrTerminalNotFound) {
+		return true
+	}
+	return isTerminalNotFoundDetail(err.Error())
+}
+
+func isTerminalNotFoundDetail(detail string) bool {
+	detail = strings.TrimSpace(detail)
+	if detail == "" {
+		return false
+	}
+	var payload struct {
+		Error struct {
+			Kind    string `json:"kind"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(detail), &payload) == nil {
+		switch strings.ToLower(strings.TrimSpace(payload.Error.Kind)) {
+		case "not_found", "exited", "gone":
+			return true
+		}
+		message := strings.ToLower(payload.Error.Message)
+		if strings.Contains(message, "no terminal") ||
+			strings.Contains(message, "terminal not found") ||
+			strings.Contains(message, "terminal has exited") ||
+			strings.Contains(message, "terminal exited") {
+			return true
+		}
+	}
+	lower := strings.ToLower(detail)
+	return strings.Contains(lower, "not_found") ||
+		strings.Contains(lower, "no terminal") ||
+		strings.Contains(lower, "terminal not found") ||
+		strings.Contains(lower, "terminal has exited") ||
+		strings.Contains(lower, "terminal exited")
 }
 
 // SummarizeScreen normalizes a terminal screen capture into at most maxLines
@@ -126,6 +210,20 @@ func SummarizeScreen(text string, maxLines, maxChars int) string {
 		return "…"
 	}
 	return "…" + string(runes[len(runes)-(maxChars-1):])
+}
+
+// NormalizeScreenSnapshot strips ANSI/control escapes and normalizes line
+// endings and trailing whitespace per line. It preserves all screen lines,
+// leading indentation, and interior spacing, without notification limits.
+func NormalizeScreenSnapshot(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	text = StripANSI(text)
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimRightFunc(line, unicode.IsSpace)
+	}
+	return strings.Join(lines, "\n")
 }
 
 func collapseWhitespace(s string) string {

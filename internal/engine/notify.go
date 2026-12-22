@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -41,7 +42,7 @@ func (e *Engine) buildCandidate(
 	device := e.displayDevice(t.machine)
 	prefix := sanitizeShort(titlePrefix(t.role, kind, status), 64)
 	title := fitTitle(prefix, device, 100)
-	subtitle := buildSubtitle(t, status)
+	subtitle := buildSubtitleDisplay(t, status)
 
 	body := sanitizeSummary(fallback, e.summaryMaxLines, e.summaryMaxChars)
 	if body == "" {
@@ -50,6 +51,12 @@ func (e *Engine) buildCandidate(
 	needSummary := false
 	if summary := statusSummary(status, e.summaryMaxLines, e.summaryMaxChars); summary != "" {
 		body = summary
+		if bodyDuplicatesSubtitle(status, body, subtitle, e.summaryMaxLines, e.summaryMaxChars) {
+			body = sanitizeSummary(fallback, e.summaryMaxLines, e.summaryMaxChars)
+			if body == "" {
+				body = genericFallbackBody
+			}
+		}
 	} else if e.fetchScreenSummary && e.screenReader != nil {
 		needSummary = true
 	}
@@ -59,16 +66,26 @@ func (e *Engine) buildCandidate(
 		level = e.activeLevel
 	}
 	urgent := level == bark.LevelTimeSensitive || level == bark.LevelCritical
+	age := e.lastActivityAge(t)
 
 	n := bark.Notification{
 		MessageID: messageID,
-		Title:     title,
-		Subtitle:  subtitle,
-		Body:      body,
-		Group:     e.groupName(device),
-		Level:     level,
-		Sound:     e.sound,
-		Icon:      e.icon,
+		Audit: &bark.NotificationAudit{
+			Terminal:        t.key,
+			Kind:            string(kind),
+			State:           statusFingerprint(status),
+			Title:           title,
+			SilentAge:       age,
+			LastActivityAge: age,
+			TriggerReason:   notificationTriggerReason(kind, status),
+		},
+		Title:    title,
+		Subtitle: subtitle.text,
+		Body:     body,
+		Group:    e.groupName(device),
+		Level:    level,
+		Sound:    e.sound,
+		Icon:     e.icon,
 	}
 	return notificationCandidate{
 		notification: n,
@@ -76,6 +93,102 @@ func (e *Engine) buildCandidate(
 		needSummary:  needSummary,
 		urgent:       urgent,
 	}
+}
+
+func (e *Engine) lastActivityAge(t *trackedTerminal) time.Duration {
+	if t == nil || t.lastActivityAt.IsZero() {
+		return 0
+	}
+	age := e.clock.Now().Sub(t.lastActivityAt)
+	if age < 0 {
+		return 0
+	}
+	return age
+}
+
+func bodyDuplicatesSubtitle(
+	status *hc.Status,
+	body string,
+	subtitle subtitleDisplay,
+	maxLines, maxChars int,
+) bool {
+	if status == nil || body == "" {
+		return false
+	}
+	// An explicit status.msg takes priority over the title and is never
+	// replaced just because it happens to match a subtitle segment.
+	if sanitizeSummary(status.Msg, maxLines, maxChars) != "" {
+		return false
+	}
+	return subtitle.showsComplete(body)
+}
+
+func statusSubtitleLabel(t *trackedTerminal, status *hc.Status) string {
+	if status != nil {
+		if kind := blockedKind(status); kind != "" {
+			return sanitizeShort(kind, 60)
+		}
+		if title := sanitizeShort(status.Title, 60); title != "" {
+			return title
+		}
+	}
+	if t == nil {
+		return ""
+	}
+	return sanitizeShort(t.title, 60)
+}
+
+func notificationTriggerReason(kind notificationKind, status *hc.Status) string {
+	switch kind {
+	case kindMainDone:
+		return "working_completed"
+	case kindMainIdle:
+		return "working_idle"
+	case kindBlocked:
+		if blockedKind(status) == "auth" {
+			return "blocked_auth_confirmed"
+		}
+		return "blocked_status"
+	case kindError:
+		return "error_status"
+	case kindAbnormalExit:
+		return "abnormal_exit"
+	case kindLost:
+		return "terminal_lost"
+	case kindStuck:
+		return "screen_unchanged_after_confirmation"
+	case kindShellDone:
+		return "shell_exit"
+	default:
+		return "state_change"
+	}
+}
+
+func logNotificationAudit(logger *slog.Logger, n bark.Notification, result string) {
+	if logger == nil {
+		return
+	}
+	title := n.Title
+	if n.Audit != nil && n.Audit.Title != "" {
+		title = n.Audit.Title
+	}
+	attrs := []any{
+		"message_id", n.MessageID,
+		"title", title,
+		"level", n.Level,
+		"result", result,
+	}
+	if audit := n.Audit; audit != nil {
+		attrs = append(attrs,
+			"terminal", audit.Terminal,
+			"kind", audit.Kind,
+			"state", audit.State,
+			"silent_age", audit.SilentAge.String(),
+			"last_activity_age", audit.LastActivityAge.String(),
+			"trigger_reason", audit.TriggerReason,
+		)
+	}
+	logger.Info("notification dispatch audit", attrs...)
 }
 
 func (e *Engine) displayDevice(machine string) string {
@@ -167,7 +280,34 @@ func fitTitle(prefix, device string, maxRunes int) string {
 	return prefix + suffix
 }
 
+const subtitleMaxRunes = 120
+
+type subtitleDisplay struct {
+	text          string
+	completeParts []string
+}
+
+func (s subtitleDisplay) showsComplete(text string) bool {
+	if text == "" {
+		return false
+	}
+	for _, part := range s.completeParts {
+		if part == text {
+			return true
+		}
+	}
+	return false
+}
+
 func buildSubtitle(t *trackedTerminal, status *hc.Status) string {
+	return buildSubtitleDisplay(t, status).text
+}
+
+// buildSubtitleDisplay returns the final subtitle and the parts that are
+// displayed completely, without being cut by the 60-rune part limit or the
+// 120-rune total subtitle limit. Body deduplication compares against only
+// these complete parts.
+func buildSubtitleDisplay(t *trackedTerminal, status *hc.Status) subtitleDisplay {
 	parts := make([]string, 0, 3)
 	add := func(value string, maxRunes int) {
 		value = sanitizeShort(value, maxRunes)
@@ -184,22 +324,32 @@ func buildSubtitle(t *trackedTerminal, status *hc.Status) string {
 
 	add(terminalProjectName(t), 32)
 	add(t.key, 48)
-	if status != nil {
-		switch {
-		case blockedKind(status) != "":
-			add(blockedKind(status), 60)
-		case strings.TrimSpace(status.Title) != "":
-			add(status.Title, 60)
-		default:
-			add(t.title, 60)
-		}
-	} else {
-		add(t.title, 60)
-	}
+	add(statusSubtitleLabel(t, status), 60)
 	if len(parts) == 0 {
-		return ""
+		return subtitleDisplay{}
 	}
-	return truncateRunes(strings.Join(parts, " · "), 120)
+
+	joined := strings.Join(parts, " · ")
+	text := truncateRunes(joined, subtitleMaxRunes)
+	joinedRunes := []rune(joined)
+	fullLimit := subtitleMaxRunes
+	if len(joinedRunes) > subtitleMaxRunes {
+		// truncateRunes keeps maxRunes-1 content runes before appending "…".
+		fullLimit = subtitleMaxRunes - 1
+	}
+
+	completeParts := make([]string, 0, len(parts))
+	end := 0
+	for i, part := range parts {
+		if i > 0 {
+			end += len([]rune(" · "))
+		}
+		end += len([]rune(part))
+		if end <= fullLimit {
+			completeParts = append(completeParts, part)
+		}
+	}
+	return subtitleDisplay{text: text, completeParts: completeParts}
 }
 
 func terminalProjectName(t *trackedTerminal) string {

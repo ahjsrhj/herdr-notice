@@ -170,8 +170,25 @@ func TestHCProcessHelper(t *testing.T) {
 			os.Exit(2)
 		}
 		os.Exit(0)
+	case "read-snapshot":
+		if len(args) != 4 || args[0] != "read" || args[1] != "t7" || args[2] != "--lines" || args[3] != "15" {
+			_, _ = fmt.Fprintln(os.Stderr, "unexpected read args")
+			os.Exit(2)
+		}
+		_, _ = fmt.Fprint(os.Stdout,
+			"\x1b[36mheader one\x1b[0m   \r\n"+
+				"\x1b[36mheader two\x1b[0m\t \r\n"+
+				"middle "+strings.Repeat("x", 300)+"   \r\n"+
+				"line four   \r\n"+
+				"\x1b[32mstatus: working\x1b[0m\t\r\n"+
+				"\x1b[2m> input\x1b[0m   ",
+		)
+		os.Exit(0)
 	case "read-error":
 		_, _ = fmt.Fprintln(os.Stderr, "\x1b[31mboom\x1b[0m")
+		os.Exit(2)
+	case "read-not-found":
+		_, _ = fmt.Fprintln(os.Stderr, `{"error":{"kind":"not_found","message":"no terminal \"t7\""}}`)
 		os.Exit(2)
 	case "read-sleep":
 		time.Sleep(30 * time.Second)

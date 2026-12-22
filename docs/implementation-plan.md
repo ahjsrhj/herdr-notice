@@ -71,7 +71,7 @@ hc events --json
 3. **通知层**：生成 Watch 友好的标题、副标题和正文，异步补齐摘要，并可靠发送到一个或多个 Bark endpoint。
 4. **部署层**：配置加载、交互式初始化、安装脚本和操作系统自启动管理。
 
-各层之间只通过纯数据结构交互。接入层不得直接调用 Bark；判定层不得执行 `hc read` 或进行网络 I/O；发送层不得反向改变终端状态。
+各层之间只通过纯数据结构交互。接入层不得直接调用 Bark；状态机锁内不得执行 `hc read` 或网络 I/O，屏幕探测由引擎在释放锁后执行，再持锁复核状态；发送层不得反向改变终端状态。
 
 ## 3. `hc 0.1.23` 协议接入
 
@@ -264,11 +264,14 @@ hc events --json
 
 - 配置键为 `subagent_stuck_timeout_minutes`，默认 10 分钟；设为 0 表示完全关闭。
 - 目的不是替代 OSC 7501，而是捕获没有 status 上报的死锁、子进程仍在但不再产生事件，以及首次进入目录时的 trust 弹窗。
-- 只对未终止、未 `mute`、当前角色仍为子 agent 的终端启用。
+- 只对未终止、未 `mute`、当前角色仍为子 agent，且 `current_status != nil && normalize_state(current_status.state) == "working"` 的终端启用；不得回退到陈旧的 `last_status`。
 - `last_activity` 在 `created`、`restarted`、`status`、`turn`、`title`、`labels`、`finished`、`lost` 等真实终端事件到达时刷新；心跳、连接读超时和后台重试不得刷新它。
-- 当当前状态为无 status 或 `working`，且 `now - last_activity >= timeout` 时判定为静默卡住。当前状态已经是 `idle`、`done`、`blocked` 或 `error` 时不由该巡检器重复推断；它们分别按正常结束或即时异常规则处理。
+- 只有 `now - last_activity >= timeout` 后才按需在引擎锁外执行 `hc read <terminal> --lines N` 获取完整可读屏幕快照。快照去除 ANSI 转义并归一化行尾空白，不套用通知正文的 3 行/280 字摘要限制，再计算 SHA-256 指纹；生产 reader 通过可选的 `ScreenSnapshotReader` 能力走完整屏幕路径，仅实现基础 `ScreenReader` 的外部/测试 reader 回退到摘要读取以保持兼容。
+- 首次探测只建立屏幕指纹基线，不立即通知；经过至少一个巡检确认间隔后，完整屏幕内容发生变化则刷新 `last_activity` 和基线，只有连续两次探测内容完全相同且锁内复查仍为活跃的 `working` 子 agent 时才通知。
+- 探测期间收到新的 hc 事件、状态切出 `working`、终端被重建/移除，或 `hc read` 报告终端不存在/已退出时取消本次通知；瞬时读取错误记录日志并清空基线，必须重新完成两次成功探测，避免误报。
+- 当前状态已经是 `idle`、`done`、`blocked`、`error` 或已清空时不由该巡检器推断卡住；它们分别按正常结束、即时异常或状态机规则处理。
 - 重连快照把活动时间重置为当前时刻，避免把服务停机时间误算为卡住时间。
-- 首次触发后进入该终端的“卡住状态”。只要仍处于相同无进展状态，后续提醒必须经过 `stuck_cooldown_seconds`，默认 300 秒；收到新活动、状态改变或终端结束后清除卡住状态。
+- 首次触发后进入该终端的“卡住状态”。只要仍处于相同无进展状态，后续提醒必须经过 `stuck_cooldown_seconds`（默认 300 秒）并再次确认屏幕仍与基线一致；收到新活动、状态改变或终端结束后清除卡住状态。
 - `herdr.notice=stuck-only` 时只保留这条路径；`mute` 连这条路径也关闭。
 
 ## 6. 去重、冷却与事件合并
@@ -299,7 +302,10 @@ hc events --json
 | `working -> blocked(permission)`，主 agent | 一次 `timeSensitive` |
 | `working -> blocked(question)`，子 agent | 一次 `timeSensitive` |
 | 子 agent `done`、`idle`、正常退出、`reason=killed` | 均不通知 |
-| 子 agent 无 status 持续 10 分钟 | 一次卡住 `timeSensitive` |
+| 子 agent `working`、屏幕持续变化超过 10 分钟 | 不通知，刷新活动时间 |
+| 子 agent `working`、屏幕连续两次探测完全不变 | 一次卡住 `timeSensitive` |
+| 探测期间切出 `working`、收到新事件或 `hc read` 返回 not_found | 不通知 |
+| 子 agent `current_status` 为空但旧 `last_status=working` | 不通知 |
 | 同一子 agent 卡住，冷却内重复巡检 | 不通知 |
 | 主/子 agent `lost` | 一次 `timeSensitive`，随后 `removed` 不重复 |
 | 首帧或重连快照包含 blocked 终端 | 不通知 |
@@ -326,7 +332,7 @@ hc events --json
 
 - 先移除 ANSI CSI、OSC、DCS 等转义序列，再删除除换行、制表符外的控制字符。
 - 合并行内连续空白和连续空行，保留最近 2 到 3 条非空有效行。若内容来自屏幕底部，优先保留最后几行，但不要把单行提示符误当完整摘要。
-- 按 Unicode rune 截断，不得切断 UTF-8 字符。默认正文上限 3 行、约 280 个字符；标题和副标题分别保持短小，避免 Apple Watch 上被截成无意义前缀。
+- 按 Unicode rune 截断，不得切断 UTF-8 字符。默认正文上限 3 行、约 280 个字符（仅用于通知正文；卡住检测使用 5.7 的完整屏幕快照指纹）；标题和副标题分别保持短小，避免 Apple Watch 上被截成无意义前缀。
 - Bark 使用纯文本字段，不把终端输出解释为 HTML 或 Markdown。
 
 ### 7.3 Apple Watch 友好格式
@@ -336,6 +342,7 @@ hc events --json
 - `title`：状态图标、角色/原因和设备名。设备名是强制项。
 - `subtitle`：项目/标题、终端地址、agent 标题的简短组合；缺失字段直接省略，不输出空分隔符。
 - `body`：净化后的 2 到 3 行摘要。
+- `subtitle`/`body` 去重以最终生成的 `subtitle` 为准：仅当正文标准化文本与 `subtitle` 中某个未被 60 字分段限制或 120 字总长限制截断的完整段完全相等时才去重。标题超过 60 字、包含多行，或因项目名/终端地址较长导致 `subtitle` 在 120 字处截断时，必须保留完整正文（仍受正文 3 行/280 字摘要限制），不得替换为通用兜底文本；`stuck` 类型去重后回退到卡住时长说明。
 - `group`：默认 `herdr-notice/<device>`，让同一设备的通知聚合。
 - `level`：正常完成用 `active`；阻塞、错误、异常退出、`lost`、卡住用 `timeSensitive`。
 - `sound`：默认 `default`，允许配置为空以静音，但不得影响通知文本中的设备名。

@@ -59,16 +59,27 @@ func (f NotifierFunc) Enqueue(n bark.Notification) error {
 	return f(n)
 }
 
-// ScreenReader fetches a sanitized screen summary for a terminal. The default
-// implementation calls hc.ReadScreenSummary with the configured hc binary.
+// ScreenReader fetches a sanitized screen summary for a terminal. It is used
+// for notification bodies and as a compatibility fallback for stuck-activity
+// fingerprints. The default implementation calls hc.ReadScreenSummary with
+// the configured hc binary.
 type ScreenReader interface {
 	ReadScreenSummary(ctx context.Context, terminal string) (string, error)
 }
 
+// ScreenSnapshotReader is an optional extension implemented by the production
+// hc reader. Stuck-activity detection prefers a complete normalized screen
+// snapshot so changes outside the notification summary still count as
+// activity.
+type ScreenSnapshotReader interface {
+	ReadScreenSnapshot(ctx context.Context, terminal string) (string, error)
+}
+
 var (
-	_ Stream       = (*hc.EventStream)(nil)
-	_ Notifier     = (*bark.Client)(nil)
-	_ ScreenReader = (*hcScreenReader)(nil)
+	_ Stream               = (*hc.EventStream)(nil)
+	_ Notifier             = (*bark.Client)(nil)
+	_ ScreenReader         = (*hcScreenReader)(nil)
+	_ ScreenSnapshotReader = (*hcScreenReader)(nil)
 )
 
 // ScreenReaderFunc adapts a function to ScreenReader.
@@ -102,8 +113,10 @@ type Options struct {
 	Stream   Stream
 	Notifier Notifier
 
-	// ScreenReader defaults to hc.ReadScreenSummary. It is only invoked when
-	// FetchScreenSummary is true and neither status.msg nor status.title exists.
+	// ScreenReader defaults to hc.ReadScreenSummary. Notification bodies invoke
+	// it only when FetchScreenSummary is true and neither status.msg nor
+	// status.title exists. Stuck detection invokes it on demand after timeout
+	// and prefers ScreenSnapshotReader when the implementation provides it.
 	ScreenReader       ScreenReader
 	FetchScreenSummary bool
 

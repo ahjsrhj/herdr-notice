@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 type Level string
@@ -15,10 +16,23 @@ const (
 	LevelCritical      Level = "critical"
 )
 
+// NotificationAudit carries non-payload metadata used for structured delivery
+// audit logs. It is never serialized into the Bark request.
+type NotificationAudit struct {
+	Terminal        string
+	Kind            string
+	State           string
+	Title           string
+	SilentAge       time.Duration
+	LastActivityAge time.Duration
+	TriggerReason   string
+}
+
 // Notification is the structured notification payload shared with the engine.
 // MessageID is internal only and is never sent to Bark.
 type Notification struct {
-	MessageID string `json:"-"`
+	MessageID string             `json:"-"`
+	Audit     *NotificationAudit `json:"-"`
 
 	Title    string `json:"title"`
 	Subtitle string `json:"subtitle,omitempty"`

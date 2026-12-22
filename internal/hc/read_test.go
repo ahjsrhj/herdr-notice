@@ -36,6 +36,46 @@ func TestReadScreenSummaryWithOptions(t *testing.T) {
 	}
 }
 
+func TestReadScreenSnapshotWithOptionsPreservesFullScreen(t *testing.T) {
+	factory, _ := newHelperCommandFactory(t, "read-snapshot")
+	got, err := ReadScreenSnapshotWithOptions(context.Background(), filepath.Join("testdata", "hc"), "t7", 15, ReadOptions{
+		CommandContext: factory,
+	})
+	if err != nil {
+		t.Fatalf("ReadScreenSnapshotWithOptions() error = %v", err)
+	}
+	want := "header one\nheader two\nmiddle " + strings.Repeat("x", 300) +
+		"\nline four\nstatus: working\n> input"
+	if got != want {
+		t.Fatalf("snapshot = %q, want %q", got, want)
+	}
+	if len([]rune(got)) <= DefaultSummaryMaxChars {
+		t.Fatalf("snapshot length = %d, want > %d", len([]rune(got)), DefaultSummaryMaxChars)
+	}
+
+	factory, _ = newHelperCommandFactory(t, "read-snapshot")
+	summary, err := ReadScreenSummaryWithOptions(context.Background(), filepath.Join("testdata", "hc"), "t7", 15, ReadOptions{
+		CommandContext: factory,
+	})
+	if err != nil {
+		t.Fatalf("ReadScreenSummaryWithOptions() error = %v", err)
+	}
+	if wantSummary := "line four\nstatus: working\n> input"; summary != wantSummary {
+		t.Fatalf("summary = %q, want %q", summary, wantSummary)
+	}
+}
+
+func TestNormalizeScreenSnapshot(t *testing.T) {
+	input := "\x1b[31mred\x1b[0m  \r\n" +
+		"  indented\t \r" +
+		"line two   \n\n" +
+		strings.Repeat("y", 300) + "   "
+	want := "red\n  indented\nline two\n\n" + strings.Repeat("y", 300)
+	if got := NormalizeScreenSnapshot(input); got != want {
+		t.Fatalf("NormalizeScreenSnapshot() = %q, want %q", got, want)
+	}
+}
+
 func TestReadScreenSummaryErrors(t *testing.T) {
 	factory, _ := newHelperCommandFactory(t, "read-error")
 	_, err := ReadScreenSummaryWithOptions(context.Background(), filepath.Join("testdata", "hc"), "t7", 15, ReadOptions{
@@ -49,6 +89,32 @@ func TestReadScreenSummaryErrors(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "\x1b") {
 		t.Fatalf("error %q leaked escape sequence", err)
+	}
+}
+
+func TestReadScreenSummaryTerminalNotFound(t *testing.T) {
+	factory, _ := newHelperCommandFactory(t, "read-not-found")
+	_, err := ReadScreenSummaryWithOptions(context.Background(), filepath.Join("testdata", "hc"), "t7", 15, ReadOptions{
+		CommandContext: factory,
+	})
+	if !errors.Is(err, ErrTerminalNotFound) {
+		t.Fatalf("error = %v, want ErrTerminalNotFound", err)
+	}
+	if !IsTerminalNotFound(err) {
+		t.Fatalf("IsTerminalNotFound(%v) = false, want true", err)
+	}
+	if IsTerminalNotFound(errors.New("temporary hc read failure")) {
+		t.Fatal("temporary read failure classified as terminal not found")
+	}
+}
+
+func TestReadScreenSnapshotTerminalNotFound(t *testing.T) {
+	factory, _ := newHelperCommandFactory(t, "read-not-found")
+	_, err := ReadScreenSnapshotWithOptions(context.Background(), filepath.Join("testdata", "hc"), "t7", 15, ReadOptions{
+		CommandContext: factory,
+	})
+	if !errors.Is(err, ErrTerminalNotFound) {
+		t.Fatalf("error = %v, want ErrTerminalNotFound", err)
 	}
 }
 

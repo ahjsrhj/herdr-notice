@@ -132,7 +132,7 @@ herdr-notice init --non-interactive \
 
 - **主 Agent**：`working -> done` 或 `working -> idle` 且工作周期达到 `min_working_seconds`（默认 15 秒）时发送 `active`；进入非 auth 的 `blocked`、`error`、异常退出或 `lost` 时发送 `timeSensitive`；`blocked/auth` 默认先等待 10 秒确认窗口；正常退出和 `reason=killed` 不通知。
 - **委托中的主 Agent**：`suppress_main_done_with_active_subagents = true`（默认）时，只要仍有运行/未停止的子 Agent（含多级后代），主 Agent 的停止与正常完成补报会暂缓通知；待后代全部停止后，下一次停止才发送最终完成通知，并按首次委托开始计算总耗时。主 Agent 的非 auth `blocked`、`error`、异常退出和 `lost` 仍立即通知。
-- **子 Agent**：`done`、`idle`、正常退出与 `reason=killed` 永不通知；非 auth 的 `blocked`、`error`、异常退出与 `lost` 发送 `timeSensitive`；`blocked/auth` 默认等待 10 秒确认窗口。连续无活动超过 `subagent_stuck_timeout_minutes`（默认 10，`0` 关闭）时触发静默卡住兜底，并按冷却时间避免刷屏。
+- **子 Agent**：`done`、`idle`、正常退出与 `reason=killed` 永不通知；非 auth 的 `blocked`、`error`、异常退出与 `lost` 发送 `timeSensitive`；`blocked/auth` 默认等待 10 秒确认窗口。连续无活动超过 `subagent_stuck_timeout_minutes`（默认 10，`0` 关闭）时，引擎仅在当前状态仍为 `working` 时按需执行 `hc read` 读取完整屏幕快照（去除 ANSI、归一化行尾空白，不复用通知正文的 3 行/280 字摘要）：首次建立屏幕指纹基线，下一巡检周期完整屏幕仍不变才确认卡住；屏幕变化会刷新活动时间，终端消失/退出或读取错误会保守取消或延后，确认后的提醒遵守冷却时间。
 - **普通 Shell**：默认静默，不凭空推断 blocked/error。
 - 角色判定顺序：`herdr.subagent=true` 或存在 `parent` 为子 Agent；无 `parent` 且曾持有 Agent status 为主 Agent；其余为普通 Shell。
 
@@ -154,7 +154,7 @@ herdr-notice init --non-interactive \
 
 ### 摘要与可靠性
 
-正文优先级为 `status.msg` → `status.title` → `hc read <terminal> --lines 15`（2 秒超时）→ 固定降级文本。通知通过有界队列发送，支持多 endpoint 独立重试；进程退出时会在宽限期内尽量排空队列。Bark Key 不会出现在日志、错误或 `status` 输出中。
+正文优先级为 `status.msg` → `status.title` → `hc read <terminal> --lines 15`（2 秒超时，摘要保持最后 3 条非空行/280 字上限）→ 固定降级文本；仅当标题完整显示在最终 subtitle 中且正文与其完全相同时才去重，超过 60 字、多行标题或因项目名/终端地址导致 subtitle 总长 120 字截断时保留正文。通知通过有界队列发送，支持多 endpoint 独立重试；进程退出时会在宽限期内尽量排空队列。派发和最终发送会记录 INFO 级审计日志（终端、类型、状态、标题、静默时长、触发原因和结果），Bark Key 与完整 endpoint URL 不会出现在日志、错误或 `status` 输出中。
 
 ## 命令
 

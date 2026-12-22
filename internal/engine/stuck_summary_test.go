@@ -15,19 +15,42 @@ import (
 )
 
 func TestSubagentStuckFallback(t *testing.T) {
-	t.Run("fires at timeout and respects cooldown", func(t *testing.T) {
+	t.Run("baseline then unchanged confirmation triggers and respects cooldown", func(t *testing.T) {
 		cfg := testConfig()
 		cfg.SubagentStuckTimeoutMinutes = 10
 		cfg.StuckCooldownSeconds = 300
 		notifier := newFakeNotifier()
 		clock := newFakeClock(testBaseTime)
-		engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})
+		reader := &testScreenReader{}
+		engine := mustNewEngine(t, cfg, Options{
+			Notifier:     notifier,
+			Clock:        clock,
+			ScreenReader: reader,
+		})
 
 		mustHandle(t, engine, snapshotMessage(childWorkingTerminal("t1")))
 		clock.Advance(9*time.Minute + 59*time.Second)
 		engine.CheckStuck(clock.Now())
 		if got := notifier.count(); got != 0 {
 			t.Fatalf("early stuck notifications = %d, want 0", got)
+		}
+		if calls := reader.Calls(); len(calls) != 0 {
+			t.Fatalf("screen reads before timeout = %v, want none", calls)
+		}
+
+		clock.Advance(time.Second)
+		engine.CheckStuck(clock.Now())
+		if got := notifier.count(); got != 0 {
+			t.Fatalf("baseline probe notifications = %d, want 0", got)
+		}
+		if calls := reader.Calls(); len(calls) != 1 {
+			t.Fatalf("baseline screen reads = %v, want 1", calls)
+		}
+
+		clock.Advance(14 * time.Second)
+		engine.CheckStuck(clock.Now())
+		if calls := reader.Calls(); len(calls) != 1 {
+			t.Fatalf("screen reads before confirmation interval = %v, want 1", calls)
 		}
 
 		clock.Advance(time.Second)
@@ -51,10 +74,17 @@ func TestSubagentStuckFallback(t *testing.T) {
 		if got := notifier.count(); got != 1 {
 			t.Fatalf("stuck notification inside cooldown = %d, want 1", got)
 		}
+		if calls := reader.Calls(); len(calls) != 2 {
+			t.Fatalf("screen reads inside cooldown = %v, want 2", calls)
+		}
+
 		clock.Advance(time.Second)
 		engine.CheckStuck(clock.Now())
 		if got := notifier.count(); got != 2 {
 			t.Fatalf("stuck reminder after cooldown = %d, want 2", got)
+		}
+		if calls := reader.Calls(); len(calls) != 3 {
+			t.Fatalf("screen reads after cooldown = %v, want 3", calls)
 		}
 	})
 
@@ -63,7 +93,11 @@ func TestSubagentStuckFallback(t *testing.T) {
 		cfg.SubagentStuckTimeoutMinutes = 10
 		notifier := newFakeNotifier()
 		clock := newFakeClock(testBaseTime)
-		engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})
+		engine := mustNewEngine(t, cfg, Options{
+			Notifier:     notifier,
+			Clock:        clock,
+			ScreenReader: &testScreenReader{},
+		})
 
 		mustHandle(t, engine, snapshotMessage(childWorkingTerminal("t1")))
 		clock.Advance(5 * time.Minute)
@@ -72,6 +106,11 @@ func TestSubagentStuckFallback(t *testing.T) {
 		mustHandle(t, engine, heartbeatMessage(2))
 		mustHandle(t, engine, eventMessage(hc.Event{Type: "future_fact", Terminal: "t1"}))
 		clock.Advance(time.Minute)
+		engine.CheckStuck(clock.Now())
+		if got := notifier.count(); got != 0 {
+			t.Fatalf("baseline probe notifications = %d, want 0", got)
+		}
+		clock.Advance(15 * time.Second)
 		engine.CheckStuck(clock.Now())
 		if got := notifier.count(); got != 1 {
 			t.Fatalf("heartbeat-reset stuck notifications = %d, want 1", got)
@@ -83,7 +122,11 @@ func TestSubagentStuckFallback(t *testing.T) {
 		cfg.SubagentStuckTimeoutMinutes = 10
 		notifier := newFakeNotifier()
 		clock := newFakeClock(testBaseTime)
-		engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})
+		engine := mustNewEngine(t, cfg, Options{
+			Notifier:     notifier,
+			Clock:        clock,
+			ScreenReader: &testScreenReader{},
+		})
 
 		mustHandle(t, engine, snapshotMessage(childWorkingTerminal("t1")))
 		clock.Advance(6 * time.Minute)
@@ -95,12 +138,17 @@ func TestSubagentStuckFallback(t *testing.T) {
 		}
 		clock.Advance(6 * time.Minute)
 		engine.CheckStuck(clock.Now())
+		if got := notifier.count(); got != 0 {
+			t.Fatalf("baseline probe notifications = %d, want 0", got)
+		}
+		clock.Advance(15 * time.Second)
+		engine.CheckStuck(clock.Now())
 		if got := notifier.count(); got != 1 {
 			t.Fatalf("stuck after fresh timeout = %d, want 1", got)
 		}
 	})
 
-	t.Run("non working states are excluded", func(t *testing.T) {
+	t.Run("non working and cleared states are excluded", func(t *testing.T) {
 		states := []string{"idle", "done", "blocked", "error"}
 		for _, state := range states {
 			t.Run(state, func(t *testing.T) {
@@ -108,7 +156,12 @@ func TestSubagentStuckFallback(t *testing.T) {
 				cfg.SubagentStuckTimeoutMinutes = 1
 				notifier := newFakeNotifier()
 				clock := newFakeClock(testBaseTime)
-				engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})
+				reader := &testScreenReader{}
+				engine := mustNewEngine(t, cfg, Options{
+					Notifier:     notifier,
+					Clock:        clock,
+					ScreenReader: reader,
+				})
 
 				mustHandle(t, engine, snapshotMessage(childWorkingTerminal("t1")))
 				mustHandle(t, engine, eventMessage(statusEvent("t1", status(state))))
@@ -118,8 +171,35 @@ func TestSubagentStuckFallback(t *testing.T) {
 				if got := notifier.count(); got != before {
 					t.Fatalf("state %s produced stuck notification: %d -> %d", state, before, got)
 				}
+				if calls := reader.Calls(); len(calls) != 0 {
+					t.Fatalf("state %s screen reads = %v, want none", state, calls)
+				}
 			})
 		}
+
+		t.Run("current status cleared with stale last status", func(t *testing.T) {
+			cfg := testConfig()
+			cfg.SubagentStuckTimeoutMinutes = 1
+			notifier := newFakeNotifier()
+			clock := newFakeClock(testBaseTime)
+			reader := &testScreenReader{}
+			engine := mustNewEngine(t, cfg, Options{
+				Notifier:     notifier,
+				Clock:        clock,
+				ScreenReader: reader,
+			})
+
+			mustHandle(t, engine, snapshotMessage(childWorkingTerminal("t1")))
+			mustHandle(t, engine, eventMessage(clearStatusEvent("t1")))
+			clock.Advance(10 * time.Minute)
+			engine.CheckStuck(clock.Now())
+			if got := notifier.count(); got != 0 {
+				t.Fatalf("cleared current status produced %d notifications, want 0", got)
+			}
+			if calls := reader.Calls(); len(calls) != 0 {
+				t.Fatalf("cleared current status screen reads = %v, want none", calls)
+			}
+		})
 	})
 
 	t.Run("role policy and termination filtering", func(t *testing.T) {
@@ -176,7 +256,11 @@ func TestSubagentStuckFallback(t *testing.T) {
 				cfg.SubagentStuckTimeoutMinutes = 1
 				notifier := newFakeNotifier()
 				clock := newFakeClock(testBaseTime)
-				engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})
+				engine := mustNewEngine(t, cfg, Options{
+					Notifier:     notifier,
+					Clock:        clock,
+					ScreenReader: &testScreenReader{},
+				})
 
 				terminal, after := test.terminal()
 				mustHandle(t, engine, snapshotMessage(terminal))
@@ -185,6 +269,8 @@ func TestSubagentStuckFallback(t *testing.T) {
 				}
 				before := notifier.count()
 				clock.Advance(5 * time.Minute)
+				engine.CheckStuck(clock.Now())
+				clock.Advance(15 * time.Second)
 				engine.CheckStuck(clock.Now())
 				if got := notifier.count(); got != test.wantNotes {
 					t.Fatalf("notifications after stuck check = %d, want %d (before %d)", got, test.wantNotes, before)
@@ -199,11 +285,18 @@ func TestSubagentStuckFallback(t *testing.T) {
 		cfg.StuckCooldownSeconds = 600
 		notifier := newFakeNotifier()
 		clock := newFakeClock(testBaseTime)
-		engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})
+		reader := &testScreenReader{}
+		engine := mustNewEngine(t, cfg, Options{
+			Notifier:     notifier,
+			Clock:        clock,
+			ScreenReader: reader,
+		})
 
 		child := childWorkingTerminal("t1")
 		mustHandle(t, engine, snapshotMessage(child))
 		clock.Advance(time.Minute)
+		engine.CheckStuck(clock.Now())
+		clock.Advance(15 * time.Second)
 		engine.CheckStuck(clock.Now())
 		if got := notifier.count(); got != 1 {
 			t.Fatalf("first stuck = %d, want 1", got)
@@ -216,8 +309,16 @@ func TestSubagentStuckFallback(t *testing.T) {
 		if got := notifier.count(); got != 1 {
 			t.Fatalf("stuck inside preserved cooldown = %d, want 1", got)
 		}
+		if calls := reader.Calls(); len(calls) != 2 {
+			t.Fatalf("screen reads inside preserved cooldown = %v, want 2", calls)
+		}
 
 		clock.Advance(8 * time.Minute)
+		engine.CheckStuck(clock.Now())
+		if got := notifier.count(); got != 1 {
+			t.Fatalf("notification before fresh confirmation = %d, want 1", got)
+		}
+		clock.Advance(15 * time.Second)
 		engine.CheckStuck(clock.Now())
 		if got := notifier.count(); got != 2 {
 			t.Fatalf("stuck after preserved cooldown = %d, want 2", got)
@@ -230,6 +331,11 @@ func TestSubagentStuckFallback(t *testing.T) {
 		cfg.StuckCooldownSeconds = 300
 		notifier := newFakeNotifier()
 		clock := newFakeClock(testBaseTime)
+		probed := make(chan struct{}, 4)
+		reader := &testScreenReader{fn: func(context.Context, string) (string, error) {
+			probed <- struct{}{}
+			return "same screen", nil
+		}}
 		stream := &blockingStream{
 			before:  []hc.StreamMessage{snapshotMessage(childWorkingTerminal("t1"))},
 			started: make(chan struct{}),
@@ -237,6 +343,7 @@ func TestSubagentStuckFallback(t *testing.T) {
 		engine := mustNewEngine(t, cfg, Options{
 			Notifier:           notifier,
 			Clock:              clock,
+			ScreenReader:       reader,
 			Stream:             stream,
 			StuckCheckInterval: time.Second,
 		})
@@ -257,6 +364,13 @@ func TestSubagentStuckFallback(t *testing.T) {
 		}
 
 		clock.Advance(time.Minute)
+		clock.Tick()
+		select {
+		case <-probed:
+		case <-time.After(time.Second):
+			t.Fatal("baseline screen probe did not run")
+		}
+		clock.Advance(time.Second)
 		clock.Tick()
 		n := notifier.wait(t, time.Second)
 		if !strings.Contains(n.Title, "可能卡住") {

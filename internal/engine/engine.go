@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -98,10 +99,15 @@ type trackedTerminal struct {
 	role   Role
 	policy NoticePolicy
 
-	stuckActive       bool
-	stuckFingerprint  string
-	stuckLastNotified time.Time
-	cooldowns         map[string]time.Time
+	stuckActive           bool
+	stuckFingerprint      string
+	stuckLastNotified     time.Time
+	stuckProbeBaseline    string
+	stuckProbeBaselineAt  time.Time
+	stuckProbeSeq         uint64
+	stuckProbeInFlight    bool
+	stuckProbeUnavailable bool
+	cooldowns             map[string]time.Time
 
 	pendingBlockedAuth *pendingBlockedAuthNotification
 }
@@ -134,12 +140,45 @@ func (t *realTicker) Chan() <-chan time.Time { return t.ticker.C }
 func (t *realTicker) Stop()                  { t.ticker.Stop() }
 
 type hcScreenReader struct {
-	binary string
-	lines  int
+	binary  string
+	lines   int
+	timeout time.Duration
 }
 
 func (r hcScreenReader) ReadScreenSummary(ctx context.Context, terminal string) (string, error) {
-	return hc.ReadScreenSummary(ctx, r.binary, terminal, r.lines)
+	return hc.ReadScreenSummaryWithOptions(ctx, r.binary, terminal, r.lines, hc.ReadOptions{
+		Timeout: r.timeout,
+	})
+}
+
+func (r hcScreenReader) ReadScreenSnapshot(ctx context.Context, terminal string) (string, error) {
+	return hc.ReadScreenSnapshotWithOptions(ctx, r.binary, terminal, r.lines, hc.ReadOptions{
+		Timeout: r.timeout,
+	})
+}
+
+// NewHCScreenReader builds the production ScreenReader backed by `hc read`.
+// It honors the configured hc binary, line count, and read timeout, and also
+// implements ScreenSnapshotReader for full-screen stuck detection.
+func NewHCScreenReader(cfg config.Config) ScreenReader {
+	binary, lines, timeout := normalizedHCReadSettings(cfg)
+	return hcScreenReader{binary: binary, lines: lines, timeout: timeout}
+}
+
+func normalizedHCReadSettings(cfg config.Config) (string, int, time.Duration) {
+	binary := strings.TrimSpace(cfg.HC.Binary)
+	if binary == "" {
+		binary = "hc"
+	}
+	lines := cfg.HC.ReadLines
+	if lines <= 0 {
+		lines = hc.DefaultReadLines
+	}
+	timeout := time.Duration(cfg.HC.ReadTimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = hc.DefaultReadTimeout
+	}
+	return binary, lines, timeout
 }
 
 // New builds an Engine. When Options.Stream is nil, New creates an
@@ -210,18 +249,7 @@ func New(opts Options) (*Engine, error) {
 		return nil, fmt.Errorf("engine: invalid notification.urgent_level %q", notif.UrgentLevel)
 	}
 
-	hcBin := strings.TrimSpace(cfg.HC.Binary)
-	if hcBin == "" {
-		hcBin = "hc"
-	}
-	readLines := cfg.HC.ReadLines
-	if readLines <= 0 {
-		readLines = hc.DefaultReadLines
-	}
-	readTimeout := time.Duration(cfg.HC.ReadTimeoutSeconds) * time.Second
-	if readTimeout <= 0 {
-		readTimeout = hc.DefaultReadTimeout
-	}
+	hcBin, readLines, readTimeout := normalizedHCReadSettings(cfg)
 	readMaxParallel := cfg.HC.ReadMaxParallel
 	if readMaxParallel <= 0 {
 		readMaxParallel = 4
@@ -253,7 +281,7 @@ func New(opts Options) (*Engine, error) {
 
 	reader := opts.ScreenReader
 	if reader == nil {
-		reader = hcScreenReader{binary: hcBin, lines: readLines}
+		reader = hcScreenReader{binary: hcBin, lines: readLines, timeout: readTimeout}
 	}
 
 	stream := opts.Stream
@@ -436,12 +464,219 @@ func (e *Engine) CheckStuck(now time.Time) {
 }
 
 func (e *Engine) checkStuck(ctx context.Context, now time.Time) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probes := e.scheduleStuckProbes(now)
+	if len(probes) == 0 {
+		return
+	}
+	results := e.readStuckProbes(ctx, probes)
+
 	e.mu.Lock()
-	candidates := e.checkStuckLocked(now)
+	candidates := e.completeStuckProbesLocked(now, results)
 	e.mu.Unlock()
 	for _, candidate := range candidates {
 		e.dispatch(ctx, candidate)
 	}
+}
+
+type stuckScreenProbe struct {
+	terminal *trackedTerminal
+	key      string
+	seq      uint64
+}
+
+type stuckScreenProbeResult struct {
+	probe       stuckScreenProbe
+	fingerprint string
+	err         error
+}
+
+func (e *Engine) scheduleStuckProbes(now time.Time) []stuckScreenProbe {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.screenReader == nil {
+		return nil
+	}
+
+	keys := make([]string, 0, len(e.terminals))
+	for key := range e.terminals {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	var probes []stuckScreenProbe
+	for _, key := range keys {
+		st := e.terminals[key]
+		if !e.checkStuckLocked(st, now) || st.stuckProbeUnavailable || st.stuckProbeInFlight {
+			continue
+		}
+		statusObs := statusFingerprint(st.currentStatus)
+		if e.cooldownActive(st, statusObs+"|stuck", now) {
+			e.logger.Debug("stuck reminder suppressed by cooldown",
+				"terminal", st.key,
+				"state", statusObs,
+			)
+			continue
+		}
+		if st.stuckProbeBaseline != "" &&
+			now.Sub(st.stuckProbeBaselineAt) < e.stuckCheckInterval {
+			continue
+		}
+
+		st.stuckProbeSeq++
+		st.stuckProbeInFlight = true
+		probes = append(probes, stuckScreenProbe{
+			terminal: st,
+			key:      st.key,
+			seq:      st.stuckProbeSeq,
+		})
+	}
+	return probes
+}
+
+func (e *Engine) readStuckProbes(ctx context.Context, probes []stuckScreenProbe) []stuckScreenProbeResult {
+	results := make([]stuckScreenProbeResult, len(probes))
+	workers := e.readMaxParallel
+	if workers <= 0 {
+		workers = 1
+	}
+	if workers > len(probes) {
+		workers = len(probes)
+	}
+
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for index := range jobs {
+				results[index] = e.readStuckProbe(ctx, probes[index])
+			}
+		}()
+	}
+	for i := range probes {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	return results
+}
+
+func (e *Engine) readStuckProbe(ctx context.Context, probe stuckScreenProbe) stuckScreenProbeResult {
+	timeout := e.readTimeout
+	if timeout <= 0 {
+		timeout = hc.DefaultReadTimeout
+	}
+	readCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var screen string
+	var err error
+	if snapshotReader, ok := e.screenReader.(ScreenSnapshotReader); ok {
+		screen, err = snapshotReader.ReadScreenSnapshot(readCtx, probe.key)
+	} else {
+		screen, err = e.screenReader.ReadScreenSummary(readCtx, probe.key)
+	}
+	if err == nil {
+		screen = hc.NormalizeScreenSnapshot(screen)
+	}
+	return stuckScreenProbeResult{
+		probe:       probe,
+		fingerprint: screenFingerprint(screen),
+		err:         err,
+	}
+}
+
+func (e *Engine) completeStuckProbesLocked(
+	now time.Time,
+	results []stuckScreenProbeResult,
+) []notificationCandidate {
+	var candidates []notificationCandidate
+	for _, result := range results {
+		probe := result.probe
+		st := probe.terminal
+		if st == nil || e.terminals[probe.key] != st ||
+			st.stuckProbeSeq != probe.seq || !st.stuckProbeInFlight {
+			continue
+		}
+		st.stuckProbeInFlight = false
+		if e.closed {
+			st.invalidateStuckProbe()
+			continue
+		}
+		if !e.checkStuckLocked(st, now) {
+			st.invalidateStuckProbe()
+			continue
+		}
+		if result.err != nil {
+			st.invalidateStuckProbe()
+			if hc.IsTerminalNotFound(result.err) {
+				st.stuckProbeUnavailable = true
+				e.logger.Info("stuck screen probe canceled; terminal unavailable",
+					"terminal", st.key,
+				)
+			} else {
+				e.logger.Warn("stuck screen probe failed; delaying stuck detection",
+					"terminal", st.key,
+					"error", result.err.Error(),
+				)
+			}
+			continue
+		}
+
+		if st.stuckProbeBaseline == "" {
+			st.stuckProbeBaseline = result.fingerprint
+			st.stuckProbeBaselineAt = now
+			e.logger.Debug("subagent screen baseline captured",
+				"terminal", st.key,
+			)
+			continue
+		}
+		if result.fingerprint != st.stuckProbeBaseline {
+			st.lastActivityAt = now
+			st.clearStuckForActivity()
+			st.stuckProbeBaseline = result.fingerprint
+			st.stuckProbeBaselineAt = now
+			e.logger.Debug("subagent screen changed; activity refreshed",
+				"terminal", st.key,
+			)
+			continue
+		}
+		st.stuckProbeBaselineAt = now
+
+		statusObs := statusFingerprint(st.currentStatus)
+		stuckObs := statusObs + "|stuck"
+		if e.cooldownActive(st, stuckObs, now) {
+			continue
+		}
+		e.setCooldown(st, stuckObs, now)
+		st.stuckActive = true
+		st.stuckFingerprint = cooldownKey(st.role, stuckObs)
+		st.stuckLastNotified = now
+
+		candidates = append(candidates, e.buildCandidate(
+			st,
+			kindStuck,
+			st.currentStatus,
+			stuckFallback(e.stuckTimeout),
+			fmt.Sprintf("%s:%d:%s:%s:%d",
+				st.key,
+				st.lifecycle,
+				kindStuck,
+				statusObs,
+				now.UnixNano(),
+			),
+		))
+	}
+	return candidates
+}
+
+func screenFingerprint(screen string) string {
+	sum := sha256.Sum256([]byte(screen))
+	return fmt.Sprintf("%x", sum[:])
 }
 
 func (e *Engine) dispatch(ctx context.Context, candidate notificationCandidate) {
@@ -450,6 +685,7 @@ func (e *Engine) dispatch(ctx context.Context, candidate notificationCandidate) 
 	}
 	if candidate.needSummary && e.fetchScreenSummary && e.summary != nil {
 		if e.summary.submit(ctx, candidate) {
+			logNotificationAudit(e.logger, candidate.notification, "summary_queued")
 			return
 		}
 		e.logger.Warn("screen summary queue full; using fallback body",
@@ -457,12 +693,15 @@ func (e *Engine) dispatch(ctx context.Context, candidate notificationCandidate) 
 		)
 	}
 	if err := e.notifier.Enqueue(candidate.notification); err != nil {
+		logNotificationAudit(e.logger, candidate.notification, "failed")
 		e.logger.Warn("notification enqueue failed",
 			"terminal", candidate.terminalKey,
 			"level", candidate.notification.Level,
 			"error", err.Error(),
 		)
+		return
 	}
+	logNotificationAudit(e.logger, candidate.notification, "enqueued")
 }
 
 // Snapshot returns a deep-copied, address-sorted view of tracked terminals.
@@ -625,6 +864,10 @@ func snapshotTerminalStart(record hc.Terminal, now time.Time) time.Time {
 }
 
 func (e *Engine) handleEventLocked(event *hc.Event, now time.Time) []notificationCandidate {
+	if st := e.terminals[event.Terminal]; st != nil {
+		st.invalidateStuckProbe()
+		st.stuckProbeUnavailable = false
+	}
 	switch event.Type {
 	case hc.EventCreated, hc.EventRestarted:
 		return e.handleCreatedLocked(event, now)
@@ -1178,61 +1421,17 @@ func (e *Engine) touchLocked(key string, now time.Time) {
 	st.clearStuckForActivity()
 }
 
-func (e *Engine) checkStuckLocked(now time.Time) []notificationCandidate {
-	if e.stuckTimeout <= 0 {
-		return nil
+func (e *Engine) checkStuckLocked(st *trackedTerminal, now time.Time) bool {
+	if e.stuckTimeout <= 0 || st == nil || st.terminated || st.role != RoleSubagent {
+		return false
 	}
-	keys := make([]string, 0, len(e.terminals))
-	for key := range e.terminals {
-		keys = append(keys, key)
+	if !policyAllowsStuck(st.role, st.policy) {
+		return false
 	}
-	sort.Strings(keys)
-
-	var candidates []notificationCandidate
-	for _, key := range keys {
-		st := e.terminals[key]
-		if st == nil || st.terminated || st.role != RoleSubagent {
-			continue
-		}
-		if !policyAllowsStuck(st.role, st.policy) {
-			continue
-		}
-		if st.currentStatus != nil && normalizeState(st.currentStatus.State) != "working" {
-			continue
-		}
-		if now.Sub(st.lastActivityAt) < e.stuckTimeout {
-			continue
-		}
-
-		statusObs := statusFingerprint(st.currentStatus)
-		stuckObs := statusObs + "|stuck"
-		if e.cooldownActive(st, stuckObs, now) {
-			e.logger.Debug("stuck reminder suppressed by cooldown",
-				"terminal", st.key,
-				"state", statusObs,
-			)
-			continue
-		}
-		e.setCooldown(st, stuckObs, now)
-		st.stuckActive = true
-		st.stuckFingerprint = cooldownKey(st.role, stuckObs)
-		st.stuckLastNotified = now
-
-		candidates = append(candidates, e.buildCandidate(
-			st,
-			kindStuck,
-			preferredStatus(st),
-			stuckFallback(e.stuckTimeout),
-			fmt.Sprintf("%s:%d:%s:%s:%d",
-				st.key,
-				st.lifecycle,
-				kindStuck,
-				stuckObs,
-				now.UnixNano(),
-			),
-		))
+	if st.currentStatus == nil || normalizeState(st.currentStatus.State) != "working" {
+		return false
 	}
-	return candidates
+	return now.Sub(st.lastActivityAt) >= e.stuckTimeout
 }
 
 func (e *Engine) ensureTrackedLocked(key string, now time.Time) *trackedTerminal {
@@ -1654,6 +1853,8 @@ func (st *trackedTerminal) deleteCooldownForObserved(role Role, observed string)
 }
 
 func (st *trackedTerminal) clearStuckForActivity() {
+	st.invalidateStuckProbe()
+	st.stuckProbeUnavailable = false
 	if st.cooldowns != nil {
 		if st.stuckFingerprint != "" {
 			delete(st.cooldowns, st.stuckFingerprint)
@@ -1665,6 +1866,13 @@ func (st *trackedTerminal) clearStuckForActivity() {
 	st.stuckLastNotified = time.Time{}
 }
 
+func (st *trackedTerminal) invalidateStuckProbe() {
+	st.stuckProbeSeq++
+	st.stuckProbeInFlight = false
+	st.stuckProbeBaseline = ""
+	st.stuckProbeBaselineAt = time.Time{}
+}
+
 func pruneCooldowns(cooldowns map[string]time.Time, now time.Time) map[string]time.Time {
 	out := make(map[string]time.Time)
 	for key, until := range cooldowns {
@@ -1673,13 +1881,6 @@ func pruneCooldowns(cooldowns map[string]time.Time, now time.Time) map[string]ti
 		}
 	}
 	return out
-}
-
-func preferredStatus(st *trackedTerminal) *hc.Status {
-	if st.currentStatus != nil {
-		return st.currentStatus
-	}
-	return st.lastStatus
 }
 
 func completionMessageID(st *trackedTerminal, kind notificationKind) string {

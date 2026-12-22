@@ -99,6 +99,7 @@ func (a *App) cmdRun(args []string) error {
 	eng, err := a.NewEngine(engine.Options{
 		Config:             cfg,
 		Notifier:           client,
+		ScreenReader:       engine.NewHCScreenReader(cfg),
 		FetchScreenSummary: true,
 		NotifyOnIdle:       true,
 		Hostname:           a.Hostname,

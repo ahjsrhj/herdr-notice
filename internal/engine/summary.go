@@ -161,6 +161,7 @@ func (p *summaryPool) enqueue(n bark.Notification, terminal string) {
 		return
 	}
 	if err := p.notifier.Enqueue(n); err != nil {
+		logNotificationAudit(p.logger, n, "failed")
 		p.logger.Warn("notification enqueue failed after screen summary",
 			"terminal", terminal,
 			"level", n.Level,
