@@ -50,6 +50,9 @@ func TestInitInteractiveFullURLSendsTestAndInstallsService(t *testing.T) {
 	if cfg.MachineName != "devbox" || cfg.Scope != config.ScopeLocal || cfg.SubagentStuckTimeoutMinutes != 7 {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
+	if cfg.Notification.CooldownSeconds != 60 {
+		t.Fatalf("init notification.cooldown_seconds = %d, want 60", cfg.Notification.CooldownSeconds)
+	}
 	if len(cfg.Bark.Endpoints) != 1 {
 		t.Fatalf("endpoints = %d, want 1", len(cfg.Bark.Endpoints))
 	}

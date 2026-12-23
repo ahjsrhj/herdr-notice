@@ -95,10 +95,15 @@ func (a *App) cmdRun(args []string) error {
 	if err != nil {
 		return fmt.Errorf("初始化 Bark 客户端失败: %w", err)
 	}
+	engineNotifier, err := newEngineNotifier(cfg, client, a.Hostname, logger)
+	if err != nil {
+		_ = shutdownNotifier(client, 2*time.Second)
+		return fmt.Errorf("初始化通知冷却器失败: %w", err)
+	}
 
 	eng, err := a.NewEngine(engine.Options{
 		Config:             cfg,
-		Notifier:           client,
+		Notifier:           engineNotifier,
 		ScreenReader:       engine.NewHCScreenReader(cfg),
 		FetchScreenSummary: true,
 		NotifyOnIdle:       true,

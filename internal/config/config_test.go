@@ -58,6 +58,9 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Notification.SummaryMaxLines != 3 || cfg.Notification.SummaryMaxChars != 280 {
 		t.Fatalf("unexpected summary defaults: %+v", cfg.Notification)
 	}
+	if cfg.Notification.CooldownSeconds != 60 {
+		t.Fatalf("Notification.CooldownSeconds = %d, want 60", cfg.Notification.CooldownSeconds)
+	}
 	if cfg.Delivery.TimeoutSeconds != 10 || cfg.Delivery.QueueCapacity != 256 || cfg.Delivery.MaxAttempts != 8 {
 		t.Fatalf("unexpected delivery defaults: %+v", cfg.Delivery)
 	}
@@ -83,6 +86,9 @@ func TestExampleConfigLoads(t *testing.T) {
 	}
 	if !cfg.SuppressMainDoneWithActiveSubagents {
 		t.Fatal("example suppress_main_done_with_active_subagents = false, want true")
+	}
+	if cfg.Notification.CooldownSeconds != 60 {
+		t.Fatalf("example notification.cooldown_seconds = %d, want 60", cfg.Notification.CooldownSeconds)
 	}
 	if len(cfg.Bark.Endpoints) != 2 {
 		t.Fatalf("example endpoints = %d, want 2", len(cfg.Bark.Endpoints))
@@ -145,6 +151,25 @@ enabled = true
 	}
 	if cfg.BlockedAuthConfirmationSeconds != 10 {
 		t.Fatalf("legacy config missing blocked_auth_confirmation_seconds loaded %d, want 10", cfg.BlockedAuthConfirmationSeconds)
+	}
+	if cfg.Notification.CooldownSeconds != 60 {
+		t.Fatalf("legacy config missing notification.cooldown_seconds loaded %d, want 60", cfg.Notification.CooldownSeconds)
+	}
+}
+
+func TestLoadNotificationCooldownExplicitZero(t *testing.T) {
+	cfg := validConfig()
+	cfg.Notification.CooldownSeconds = 0
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	got, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if got.Notification.CooldownSeconds != 0 {
+		t.Fatalf("notification.cooldown_seconds = %d, want explicit 0", got.Notification.CooldownSeconds)
 	}
 }
 
@@ -402,6 +427,7 @@ func TestValidateInvalidCases(t *testing.T) {
 		{name: "invalid active level", mutate: func(c *Config) { c.Notification.ActiveLevel = "loud" }, wantPath: "notification.active_level"},
 		{name: "invalid urgent level", mutate: func(c *Config) { c.Notification.UrgentLevel = "loud" }, wantPath: "notification.urgent_level"},
 		{name: "empty group prefix", mutate: func(c *Config) { c.Notification.GroupPrefix = "" }, wantPath: "notification.group_prefix"},
+		{name: "negative notification cooldown", mutate: func(c *Config) { c.Notification.CooldownSeconds = -1 }, wantPath: "notification.cooldown_seconds"},
 		{name: "summary lines too low", mutate: func(c *Config) { c.Notification.SummaryMaxLines = 0 }, wantPath: "notification.summary_max_lines"},
 		{name: "summary lines too high", mutate: func(c *Config) { c.Notification.SummaryMaxLines = 4 }, wantPath: "notification.summary_max_lines"},
 		{name: "zero summary chars", mutate: func(c *Config) { c.Notification.SummaryMaxChars = 0 }, wantPath: "notification.summary_max_chars"},

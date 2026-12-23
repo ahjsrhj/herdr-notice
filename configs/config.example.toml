@@ -33,6 +33,9 @@ active_level = "active"
 urgent_level = "timeSensitive"
 sound = "default"
 group_prefix = "herdr-notice"
+# 同一来源机器两次通知的最小间隔（秒）；0 表示关闭冷却。
+# 静默期内的通知会保留，并在冷却结束后的下一次通知时合并发送。
+cooldown_seconds = 60
 summary_max_lines = 3
 summary_max_chars = 280
 

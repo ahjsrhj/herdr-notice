@@ -58,6 +58,7 @@ type NotificationConfig struct {
 	UrgentLevel     string `toml:"urgent_level"`
 	Sound           string `toml:"sound"`
 	GroupPrefix     string `toml:"group_prefix"`
+	CooldownSeconds int    `toml:"cooldown_seconds"`
 	SummaryMaxLines int    `toml:"summary_max_lines"`
 	SummaryMaxChars int    `toml:"summary_max_chars"`
 }
@@ -145,6 +146,7 @@ func DefaultConfig() Config {
 			UrgentLevel:     "timeSensitive",
 			Sound:           "default",
 			GroupPrefix:     "herdr-notice",
+			CooldownSeconds: 60,
 			SummaryMaxLines: 3,
 			SummaryMaxChars: 280,
 		},
@@ -181,6 +183,9 @@ func decode(data []byte) (Config, error) {
 	cfg := Config{
 		SuppressMainDoneWithActiveSubagents: true,
 		BlockedAuthConfirmationSeconds:      DefaultConfig().BlockedAuthConfirmationSeconds,
+		Notification: NotificationConfig{
+			CooldownSeconds: DefaultConfig().Notification.CooldownSeconds,
+		},
 	}
 	md, err := toml.NewDecoder(bytes.NewReader(data)).Decode(&cfg)
 	if err != nil {
@@ -339,6 +344,9 @@ func (c Config) Validate() error {
 		add("notification.group_prefix", "must not be empty")
 	} else if containsControl(c.Notification.GroupPrefix) {
 		add("notification.group_prefix", "must not contain control characters")
+	}
+	if c.Notification.CooldownSeconds < 0 {
+		add("notification.cooldown_seconds", "must not be negative")
 	}
 	if c.Notification.SummaryMaxLines < 1 || c.Notification.SummaryMaxLines > 3 {
 		add("notification.summary_max_lines", "must be between 1 and 3")

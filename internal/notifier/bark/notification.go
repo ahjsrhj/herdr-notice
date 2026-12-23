@@ -20,6 +20,8 @@ const (
 // audit logs. It is never serialized into the Bark request.
 type NotificationAudit struct {
 	Terminal        string
+	Machine         string    // raw, untruncated source machine identifier
+	Timestamp       time.Time // notification build time
 	Kind            string
 	State           string
 	Title           string

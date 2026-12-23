@@ -460,12 +460,16 @@ func (c *Client) logDeliveryAudit(n Notification, err error) {
 	if audit := n.Audit; audit != nil {
 		attrs = append(attrs,
 			"terminal", audit.Terminal,
+			"machine", audit.Machine,
 			"kind", audit.Kind,
 			"state", audit.State,
 			"silent_age", audit.SilentAge.String(),
 			"last_activity_age", audit.LastActivityAge.String(),
 			"trigger_reason", audit.TriggerReason,
 		)
+		if !audit.Timestamp.IsZero() {
+			attrs = append(attrs, "timestamp", audit.Timestamp.Format(time.RFC3339Nano))
+		}
 	}
 	c.logger.Info("notification delivery audit", attrs...)
 }

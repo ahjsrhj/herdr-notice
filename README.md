@@ -144,6 +144,13 @@ herdr-notice init --non-interactive \
 - `scope = "all"` 只应在一台中心机运行，用于监听所有挂载机器。`machines.allow` 为空表示不限制，`machines.deny` 始终优先。
 - 不要在同一组机器上同时启用中心 `all` 和逐机 `local`，否则会重复通知。
 
+### 通知冷却与静默汇总
+
+- 同一来源机器（本机 `machine_name`/hostname 或远端终端地址前缀）两次通知之间的最小间隔由 `notification.cooldown_seconds` 控制，默认 `60` 秒，设为 `0` 关闭冷却。所有由 Engine 产生的通知（包括紧急/高优先级、`blocked/auth`、卡住和 Shell 通知）都受该限制；`herdr-notice test` 直接发送，不受冷却影响。
+- 冷却期内到达的通知保留在内存中，不会在冷却到期时自动补发；冷却结束后的下一条通知会作为触发点，把静默期保留的消息与本次通知合并成 1 条汇总发送。
+- 单条首发（没有待发消息）保持原通知不变。汇总保留批次中最高的 Bark Level（`critical` > `timeSensitive` > `active` > `passive`）及对应提醒属性（`sound`、`call` 等），按优先级和最新时间排序，相同 `terminal+kind+state` 折叠并标注重覆次数，超过展示条数/长度时保留“另有 N 条”省略计数。
+- 每台机器最多保留 64 个折叠条目；超出时优先保留更高优先级和更新的条目，其余计入省略计数。冷却状态和待发内容仅存在于内存，进程重启后不会保留。
+
 ### `herdr.notice` 标签覆盖
 
 - `mute`：抑制该终端全部通知，包括卡住兜底。

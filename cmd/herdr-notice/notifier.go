@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/herdr/herdr-notice/internal/engine"
 	"github.com/herdr/herdr-notice/internal/hc"
 	"github.com/herdr/herdr-notice/internal/notifier/bark"
+	"github.com/herdr/herdr-notice/internal/notifier/cooldown"
 )
 
 func newBarkNotifier(cfg config.Config, logger *slog.Logger) (notifier, error) {
@@ -36,6 +38,23 @@ func newBarkNotifier(cfg config.Config, logger *slog.Logger) (notifier, error) {
 	})
 }
 
+func newEngineNotifier(cfg config.Config, next notifier, hostname func() (string, error), logger *slog.Logger) (engine.Notifier, error) {
+	cooldownSeconds := cfg.Notification.CooldownSeconds
+	if cooldownSeconds < 0 {
+		return nil, errors.New("notification.cooldown_seconds must not be negative")
+	}
+	if cooldownSeconds == 0 {
+		return next, nil
+	}
+	return cooldown.New(next, cooldown.Options{
+		Cooldown:        time.Duration(cooldownSeconds) * time.Second,
+		SummaryMaxLines: cfg.Notification.SummaryMaxLines,
+		SummaryMaxChars: cfg.Notification.SummaryMaxChars,
+		DefaultMachine:  defaultMachineName(cfg, hostname),
+		Logger:          logger,
+	})
+}
+
 func shutdownNotifier(client notifier, timeout time.Duration) error {
 	if client == nil {
 		return nil
@@ -45,13 +64,18 @@ func shutdownNotifier(client notifier, timeout time.Duration) error {
 	return client.Shutdown(ctx)
 }
 
-func effectiveDeviceName(cfg config.Config, hostname func() (string, error)) string {
+func defaultMachineName(cfg config.Config, hostname func() (string, error)) string {
 	name := strings.TrimSpace(cfg.MachineName)
 	if name == "" && hostname != nil {
 		if host, err := hostname(); err == nil {
 			name = strings.TrimSpace(host)
 		}
 	}
+	return name
+}
+
+func effectiveDeviceName(cfg config.Config, hostname func() (string, error)) string {
+	name := defaultMachineName(cfg, hostname)
 	name = sanitizeDisplay(name, 80)
 	if name == "" {
 		return engine.UnknownHost

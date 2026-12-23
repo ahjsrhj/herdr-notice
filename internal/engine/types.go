@@ -8,6 +8,7 @@ import (
 	"github.com/herdr/herdr-notice/internal/config"
 	"github.com/herdr/herdr-notice/internal/hc"
 	"github.com/herdr/herdr-notice/internal/notifier/bark"
+	"github.com/herdr/herdr-notice/internal/notifytext"
 )
 
 const (
@@ -15,7 +16,7 @@ const (
 	LabelNotice   = "herdr.notice"
 	LabelAgent    = "herdr.agent"
 
-	UnknownHost = "unknown-host"
+	UnknownHost = notifytext.UnknownHost
 )
 
 // Role is the notification role assigned to a tracked terminal.

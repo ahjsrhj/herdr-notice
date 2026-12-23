@@ -281,6 +281,7 @@ func (a *App) runInit(ctx context.Context, configPath string, opts initOptions) 
 	fmt.Fprintf(a.Stdout, "  Bark: %s\n", maskedBarkEndpoint(endpoint))
 	fmt.Fprintf(a.Stdout, "  设备名: %s\n", machineName)
 	fmt.Fprintf(a.Stdout, "  多机范围: %s\n", scope)
+	fmt.Fprintf(a.Stdout, "  通知冷却: %d 秒（0 关闭）\n", cfg.Notification.CooldownSeconds)
 	if timeoutMinutes == 0 {
 		fmt.Fprintln(a.Stdout, "  子 Agent 卡住超时: 0 分钟（关闭）")
 	} else {

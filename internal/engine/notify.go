@@ -8,6 +8,7 @@ import (
 
 	"github.com/herdr/herdr-notice/internal/hc"
 	"github.com/herdr/herdr-notice/internal/notifier/bark"
+	"github.com/herdr/herdr-notice/internal/notifytext"
 )
 
 type notificationKind string
@@ -39,7 +40,9 @@ func (e *Engine) buildCandidate(
 	fallback string,
 	messageID string,
 ) notificationCandidate {
-	device := e.displayDevice(t.machine)
+	now := e.clock.Now()
+	machine := e.notificationMachine(t)
+	device := e.displayDevice(machine)
 	prefix := sanitizeShort(titlePrefix(t.role, kind, status), 64)
 	title := fitTitle(prefix, device, 100)
 	subtitle := buildSubtitleDisplay(t, status)
@@ -66,12 +69,14 @@ func (e *Engine) buildCandidate(
 		level = e.activeLevel
 	}
 	urgent := level == bark.LevelTimeSensitive || level == bark.LevelCritical
-	age := e.lastActivityAge(t)
+	age := lastActivityAgeAt(t, now)
 
 	n := bark.Notification{
 		MessageID: messageID,
 		Audit: &bark.NotificationAudit{
 			Terminal:        t.key,
+			Machine:         machine,
+			Timestamp:       now,
 			Kind:            string(kind),
 			State:           statusFingerprint(status),
 			Title:           title,
@@ -95,11 +100,25 @@ func (e *Engine) buildCandidate(
 	}
 }
 
-func (e *Engine) lastActivityAge(t *trackedTerminal) time.Duration {
+func (e *Engine) notificationMachine(t *trackedTerminal) string {
+	machine := ""
+	if t != nil {
+		machine = strings.TrimSpace(t.machine)
+	}
+	if machine == "" {
+		machine = strings.TrimSpace(e.localHost)
+	}
+	if machine == "" {
+		return UnknownHost
+	}
+	return machine
+}
+
+func lastActivityAgeAt(t *trackedTerminal, now time.Time) time.Duration {
 	if t == nil || t.lastActivityAt.IsZero() {
 		return 0
 	}
-	age := e.clock.Now().Sub(t.lastActivityAt)
+	age := now.Sub(t.lastActivityAt)
 	if age < 0 {
 		return 0
 	}
@@ -181,12 +200,16 @@ func logNotificationAudit(logger *slog.Logger, n bark.Notification, result strin
 	if audit := n.Audit; audit != nil {
 		attrs = append(attrs,
 			"terminal", audit.Terminal,
+			"machine", audit.Machine,
 			"kind", audit.Kind,
 			"state", audit.State,
 			"silent_age", audit.SilentAge.String(),
 			"last_activity_age", audit.LastActivityAge.String(),
 			"trigger_reason", audit.TriggerReason,
 		)
+		if !audit.Timestamp.IsZero() {
+			attrs = append(attrs, "timestamp", audit.Timestamp.Format(time.RFC3339Nano))
+		}
 	}
 	logger.Info("notification dispatch audit", attrs...)
 }
@@ -253,31 +276,7 @@ func roleLabel(role Role) string {
 }
 
 func fitTitle(prefix, device string, maxRunes int) string {
-	device = sanitizeShort(device, 80)
-	if device == "" {
-		device = UnknownHost
-	}
-	suffix := " · " + device
-	prefix = sanitizeShort(prefix, 80)
-	if prefix == "" {
-		return device
-	}
-	if maxRunes <= 0 {
-		return prefix + suffix
-	}
-	maxPrefix := maxRunes - len([]rune(suffix))
-	if maxPrefix < 1 {
-		return device
-	}
-	prefixRunes := []rune(prefix)
-	if len(prefixRunes) > maxPrefix {
-		if maxPrefix == 1 {
-			prefix = "…"
-		} else {
-			prefix = string(prefixRunes[:maxPrefix-1]) + "…"
-		}
-	}
-	return prefix + suffix
+	return notifytext.FitTitle(prefix, device, maxRunes)
 }
 
 const subtitleMaxRunes = 120
@@ -436,39 +435,15 @@ func statusSummary(status *hc.Status, maxLines, maxChars int) string {
 }
 
 func sanitizeSummary(text string, maxLines, maxChars int) string {
-	if maxLines <= 0 {
-		maxLines = 3
-	}
-	if maxLines > 3 {
-		maxLines = 3
-	}
-	if maxChars <= 0 {
-		maxChars = 280
-	}
-	return hc.SummarizeScreen(hc.StripANSI(text), maxLines, maxChars)
+	return notifytext.SanitizeSummary(text, maxLines, maxChars)
 }
 
 func sanitizeShort(text string, maxRunes int) string {
-	text = hc.StripANSI(text)
-	text = strings.Join(strings.Fields(text), " ")
-	if text == "" {
-		return ""
-	}
-	return truncateRunes(text, maxRunes)
+	return notifytext.SanitizeShort(text, maxRunes)
 }
 
 func truncateRunes(text string, maxRunes int) string {
-	if maxRunes <= 0 {
-		return ""
-	}
-	runes := []rune(text)
-	if len(runes) <= maxRunes {
-		return text
-	}
-	if maxRunes == 1 {
-		return "…"
-	}
-	return string(runes[:maxRunes-1]) + "…"
+	return notifytext.TruncateRunes(text, maxRunes)
 }
 
 func exitFallback(reason string, exitCode *int) string {

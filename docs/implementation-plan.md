@@ -291,7 +291,17 @@ hc events --json
 - 状态真正离开再重新进入，或标签/角色改变时，旧指纹失效；这属于新的状态进入，但仍需经过普通跃迁去重。
 - 重连时保留尚未过期的冷却记录，避免刚恢复就重复提醒；不保留待完成工作周期和活动时间。
 
-### 6.3 必须覆盖的状态序列
+### 6.3 设备级通知冷却与静默汇总
+
+- 在“摘要完成之后、Bark `Enqueue` 之前”挂载实现 Engine `Notifier` 接口的设备级装饰器；`herdr-notice test` 直接调用 Bark `Notify`，显式绕过该装饰器。
+- 冷却按来源机器（本机 `machine_name`/hostname 或远端终端地址前缀）分桶，最小间隔由 `notification.cooldown_seconds` 控制，默认 60 秒，设为 0 关闭。所有 Engine 通知（包括紧急/高优先级、`blocked/auth`、卡住和 Shell 通知）统一受限。
+- 设备标识必须来自结构化的 `NotificationAudit.Machine`（未截断），不能解析 `Title` 或 `Group` 反推；Engine 所有通知路径都填充 `Machine` 与 `Timestamp`，空值回退本机名或 `unknown-host`。
+- 冷却状态为每台设备的内存态 `{lastSentAt, pending}`，使用可注入时钟；不同设备互不阻塞。冷却期内只入 `pending`，不启动定时器自动补发；冷却结束后的下一次通知才把 `pending` 与本次通知合并成 1 条汇总发送。
+- 单条首发（无 `pending`）保持原通知不变。汇总保留批次最高 Bark Level（`critical` > `timeSensitive` > `active` > `passive`）及其 `sound`、`call` 等提醒属性；按严重度优先、最新优先排序，相同 `terminal+kind+state` 折叠并标注重覆次数。
+- 每台设备最多保留 64 个折叠条目，并维护总计数与省略计数；满时优先保留更高优先级和更新的条目。正文严格受 `summary_max_lines` / `summary_max_chars` 约束，继续复用 ANSI 清理与 rune 安全截断，超出时保留“另有 N 条”省略计数。
+- 只有下游 `Enqueue` 成功才更新 `lastSentAt` 并清空 `pending`；失败时保留 `pending` 且不推进冷却窗口。冷却与 `pending` 仅存内存，进程重启后丢失。
+
+### 6.4 必须覆盖的状态序列
 
 至少用表驱动测试覆盖以下序列：
 
@@ -440,6 +450,7 @@ active_level = "active"
 urgent_level = "timeSensitive"
 sound = "default"
 group_prefix = "herdr-notice"
+cooldown_seconds = 60
 summary_max_lines = 3
 summary_max_chars = 280
 
