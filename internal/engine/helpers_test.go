@@ -29,6 +29,12 @@ func testConfig() config.Config {
 	return cfg
 }
 
+func immediateBlockedConfig() config.Config {
+	cfg := testConfig()
+	cfg.BlockedAuthConfirmationSeconds = 0
+	return cfg
+}
+
 type fakeNotifier struct {
 	mu    sync.Mutex
 	notes []bark.Notification

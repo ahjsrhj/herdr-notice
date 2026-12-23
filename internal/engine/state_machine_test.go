@@ -311,7 +311,7 @@ func TestMainUrgentTransitions(t *testing.T) {
 	})
 
 	t.Run("normal finish after blocked has no completion", func(t *testing.T) {
-		cfg := testConfig()
+		cfg := immediateBlockedConfig()
 		notifier := newFakeNotifier()
 		engine := mustNewEngine(t, cfg, Options{Notifier: notifier})
 		mustHandle(t, engine, snapshotMessage(mainWorkingTerminal("t1")))
@@ -324,7 +324,7 @@ func TestMainUrgentTransitions(t *testing.T) {
 	})
 
 	t.Run("blocked then done does not resurrect completion", func(t *testing.T) {
-		cfg := testConfig()
+		cfg := immediateBlockedConfig()
 		notifier := newFakeNotifier()
 		clock := newFakeClock(testBaseTime)
 		engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})
@@ -339,7 +339,7 @@ func TestMainUrgentTransitions(t *testing.T) {
 	})
 
 	t.Run("new working cycle after blocked can complete", func(t *testing.T) {
-		cfg := testConfig()
+		cfg := immediateBlockedConfig()
 		notifier := newFakeNotifier()
 		clock := newFakeClock(testBaseTime)
 		engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})
@@ -450,7 +450,7 @@ func TestSubagentRules(t *testing.T) {
 	}
 
 	t.Run("duplicate blocked and kind change", func(t *testing.T) {
-		cfg := testConfig()
+		cfg := immediateBlockedConfig()
 		notifier := newFakeNotifier()
 		engine := mustNewEngine(t, cfg, Options{Notifier: notifier})
 		mustHandle(t, engine, snapshotMessage(childWorkingTerminal("t1")))
@@ -499,7 +499,7 @@ func TestWorkingCycleSurvivesMetadataHeartbeatAndClear(t *testing.T) {
 }
 
 func TestDeduplicationCooldownAndLifecycle(t *testing.T) {
-	cfg := testConfig()
+	cfg := immediateBlockedConfig()
 	notifier := newFakeNotifier()
 	clock := newFakeClock(testBaseTime)
 	engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})
@@ -570,7 +570,7 @@ func TestRestartedIncrementsTrackedLifecycle(t *testing.T) {
 }
 
 func TestBlockedCooldownSurvivesSnapshotReconnect(t *testing.T) {
-	cfg := testConfig()
+	cfg := immediateBlockedConfig()
 	cfg.SubagentStuckTimeoutMinutes = 0
 	cfg.StuckCooldownSeconds = 300
 	notifier := newFakeNotifier()
@@ -609,6 +609,9 @@ func TestNewUsesDocumentedDefaultsForZeroConfig(t *testing.T) {
 	}
 	if engine.stuckCooldown != 300*time.Second {
 		t.Fatalf("stuckCooldown = %v, want 300s", engine.stuckCooldown)
+	}
+	if engine.blockedGrace != 10*time.Second {
+		t.Fatalf("blockedGrace = %v, want 10s", engine.blockedGrace)
 	}
 	if !engine.suppressMainDoneWithActiveSubagents {
 		t.Fatal("suppressMainDoneWithActiveSubagents = false, want true")
@@ -650,7 +653,7 @@ func TestNoticePolicyOverrides(t *testing.T) {
 	})
 
 	t.Run("child all keeps hard constraints", func(t *testing.T) {
-		cfg := testConfig()
+		cfg := immediateBlockedConfig()
 		notifier := newFakeNotifier()
 		clock := newFakeClock(testBaseTime)
 		engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})

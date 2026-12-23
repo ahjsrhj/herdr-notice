@@ -52,7 +52,7 @@ func TestMainCompletionSuppressedByActiveSubagents(t *testing.T) {
 				name = "empty"
 			}
 			t.Run(name, func(t *testing.T) {
-				cfg := testConfig()
+				cfg := immediateBlockedConfig()
 				notifier := newFakeNotifier()
 				clock := newFakeClock(testBaseTime)
 				engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})
@@ -341,7 +341,7 @@ func TestMainUrgentNotificationsIgnoreActiveSubagents(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := testConfig()
+			cfg := immediateBlockedConfig()
 			notifier := newFakeNotifier()
 			engine := mustNewEngine(t, cfg, Options{Notifier: notifier})
 

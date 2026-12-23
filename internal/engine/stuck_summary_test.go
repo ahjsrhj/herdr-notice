@@ -152,7 +152,7 @@ func TestSubagentStuckFallback(t *testing.T) {
 		states := []string{"idle", "done", "blocked", "error"}
 		for _, state := range states {
 			t.Run(state, func(t *testing.T) {
-				cfg := testConfig()
+				cfg := immediateBlockedConfig()
 				cfg.SubagentStuckTimeoutMinutes = 1
 				notifier := newFakeNotifier()
 				clock := newFakeClock(testBaseTime)
@@ -397,7 +397,7 @@ func mustHandleForTest(e *Engine, msg hc.StreamMessage) {
 
 func TestScreenSummarySelectionAndAsyncDelivery(t *testing.T) {
 	t.Run("fetch disabled uses fallback", func(t *testing.T) {
-		cfg := testConfig()
+		cfg := immediateBlockedConfig()
 		reader := &testScreenReader{}
 		notifier := newFakeNotifier()
 		engine := mustNewEngine(t, cfg, Options{
@@ -418,7 +418,7 @@ func TestScreenSummarySelectionAndAsyncDelivery(t *testing.T) {
 	})
 
 	t.Run("msg then title then screen read", func(t *testing.T) {
-		cfg := testConfig()
+		cfg := immediateBlockedConfig()
 		reader := &testScreenReader{}
 		notifier := newFakeNotifier()
 		engine := mustNewEngine(t, cfg, Options{
@@ -445,7 +445,7 @@ func TestScreenSummarySelectionAndAsyncDelivery(t *testing.T) {
 	})
 
 	t.Run("async read never blocks handler and sanitizes output", func(t *testing.T) {
-		cfg := testConfig()
+		cfg := immediateBlockedConfig()
 		cfg.Notification.SummaryMaxLines = 2
 		started := make(chan struct{}, 1)
 		release := make(chan struct{})
@@ -508,7 +508,7 @@ func TestScreenSummarySelectionAndAsyncDelivery(t *testing.T) {
 			func(context.Context, string) (string, error) { return "", errors.New("boom") },
 			func(context.Context, string) (string, error) { return "", nil },
 		} {
-			cfg := testConfig()
+			cfg := immediateBlockedConfig()
 			reader := &testScreenReader{fn: fn}
 			notifier := newFakeNotifier()
 			engine := mustNewEngine(t, cfg, Options{
@@ -526,7 +526,7 @@ func TestScreenSummarySelectionAndAsyncDelivery(t *testing.T) {
 	})
 
 	t.Run("close delivers fallback for canceled in-flight read", func(t *testing.T) {
-		cfg := testConfig()
+		cfg := immediateBlockedConfig()
 		started := make(chan struct{}, 1)
 		reader := &testScreenReader{fn: func(ctx context.Context, terminal string) (string, error) {
 			select {
@@ -729,7 +729,7 @@ func TestNotificationFormattingAndSanitization(t *testing.T) {
 	})
 
 	t.Run("blocked kind is used when status title is absent", func(t *testing.T) {
-		cfg := testConfig()
+		cfg := immediateBlockedConfig()
 		notifier := newFakeNotifier()
 		engine := mustNewEngine(t, cfg, Options{Notifier: notifier})
 		child := childWorkingTerminal("t1")
@@ -743,7 +743,7 @@ func TestNotificationFormattingAndSanitization(t *testing.T) {
 	})
 
 	t.Run("utf8 truncation stays valid", func(t *testing.T) {
-		cfg := testConfig()
+		cfg := immediateBlockedConfig()
 		cfg.Notification.SummaryMaxChars = 10
 		notifier := newFakeNotifier()
 		engine := mustNewEngine(t, cfg, Options{Notifier: notifier})

@@ -75,7 +75,7 @@ func TestEngineNotificationsFlowThroughCooldownAggregation(t *testing.T) {
 	mustHandle(t, engine, eventMessage(statusEvent("t2", statusWith("blocked", "auth", "认证", "Sign in required"))))
 	clock.Advance(10 * time.Second)
 	if got := len(sink.snapshot()); got != 1 {
-		t.Fatalf("blocked/auth bypassed cooldown; downstream = %d, want 1", got)
+		t.Fatalf("blocked notification bypassed cooldown; downstream = %d, want 1", got)
 	}
 
 	// Snapshot rebuilds must not reset per-machine cooldown or pending state.

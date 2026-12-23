@@ -130,13 +130,13 @@ herdr-notice init --non-interactive \
 
 ### 角色与通知
 
-- **主 Agent**：`working -> done` 或 `working -> idle` 且工作周期达到 `min_working_seconds`（默认 15 秒）时发送 `active`；进入非 auth 的 `blocked`、`error`、异常退出或 `lost` 时发送 `timeSensitive`；`blocked/auth` 默认先等待 10 秒确认窗口；正常退出和 `reason=killed` 不通知。
-- **委托中的主 Agent**：`suppress_main_done_with_active_subagents = true`（默认）时，只要仍有运行/未停止的子 Agent（含多级后代），主 Agent 的停止与正常完成补报会暂缓通知；待后代全部停止后，下一次停止才发送最终完成通知，并按首次委托开始计算总耗时。主 Agent 的非 auth `blocked`、`error`、异常退出和 `lost` 仍立即通知。
-- **子 Agent**：`done`、`idle`、正常退出与 `reason=killed` 永不通知；非 auth 的 `blocked`、`error`、异常退出与 `lost` 发送 `timeSensitive`；`blocked/auth` 默认等待 10 秒确认窗口。连续无活动超过 `subagent_stuck_timeout_minutes`（默认 10，`0` 关闭）时，引擎仅在当前状态仍为 `working` 时按需执行 `hc read` 读取完整屏幕快照（去除 ANSI、归一化行尾空白，不复用通知正文的 3 行/280 字摘要）：首次建立屏幕指纹基线，下一巡检周期完整屏幕仍不变才确认卡住；屏幕变化会刷新活动时间，终端消失/退出或读取错误会保守取消或延后，确认后的提醒遵守冷却时间。
+- **主 Agent**：`working -> done` 或 `working -> idle` 且工作周期达到 `min_working_seconds`（默认 15 秒）时发送 `active`；进入 `blocked` 后默认先等待 10 秒确认窗口，仍阻塞才发送 `timeSensitive`；`error`、异常退出或 `lost` 立即发送 `timeSensitive`；正常退出和 `reason=killed` 不通知。
+- **委托中的主 Agent**：`suppress_main_done_with_active_subagents = true`（默认）时，只要仍有运行/未停止的子 Agent（含多级后代），主 Agent 的停止与正常完成补报会暂缓通知；待后代全部停止后，下一次停止才发送最终完成通知，并按首次委托开始计算总耗时。主 Agent 的 `blocked` 仍遵守确认窗口，`error`、异常退出和 `lost` 立即通知。
+- **子 Agent**：`done`、`idle`、正常退出与 `reason=killed` 永不通知；进入 `blocked` 后默认等待 10 秒确认窗口；`error`、异常退出与 `lost` 发送 `timeSensitive`。连续无活动超过 `subagent_stuck_timeout_minutes`（默认 10，`0` 关闭）时，引擎仅在当前状态仍为 `working` 时按需执行 `hc read` 读取完整屏幕快照（去除 ANSI、归一化行尾空白，不复用通知正文的 3 行/280 字摘要）：首次建立屏幕指纹基线，下一巡检周期完整屏幕仍不变才确认卡住；屏幕变化会刷新活动时间，终端消失/退出或读取错误会保守取消或延后，确认后的提醒遵守冷却时间。
 - **普通 Shell**：默认静默，不凭空推断 blocked/error。
 - 角色判定顺序：`herdr.subagent=true` 或存在 `parent` 为子 Agent；无 `parent` 且曾持有 Agent status 为主 Agent；其余为普通 Shell。
 
-`blocked_auth_confirmation_seconds` 控制 `blocked/auth` 的确认窗口，默认 `10`，设为 `0` 表示立即通知。窗口内状态恢复、切换为其他 blocked 原因、终端退出/移除，或同步快照不再显示 `blocked/auth` 时会取消待发通知；重复的同一状态不会重置计时器。其他 blocked 类型不受该配置影响。
+`blocked_auth_confirmation_seconds`（沿用历史字段名）控制所有需要用户处理的 `blocked` 状态（`permission`、`question`、`auth` 及未知 kind）的确认窗口，默认 `10`，设为 `0` 表示立即通知。窗口内状态恢复、切换为其他 blocked 原因、终端退出/移除，或同步快照不再显示同一 blocked 状态时会取消待发通知；重复的同一状态不会重置计时器。这样首次启动时的信任文件夹确认、授权、提问或登录在用户及时处理后不会再发送通知。
 
 ### 多机防重
 
@@ -146,7 +146,7 @@ herdr-notice init --non-interactive \
 
 ### 通知冷却与静默汇总
 
-- 同一来源机器（本机 `machine_name`/hostname 或远端终端地址前缀）两次通知之间的最小间隔由 `notification.cooldown_seconds` 控制，默认 `60` 秒，设为 `0` 关闭冷却。所有由 Engine 产生的通知（包括紧急/高优先级、`blocked/auth`、卡住和 Shell 通知）都受该限制；`herdr-notice test` 直接发送，不受冷却影响。
+- 同一来源机器（本机 `machine_name`/hostname 或远端终端地址前缀）两次通知之间的最小间隔由 `notification.cooldown_seconds` 控制，默认 `60` 秒，设为 `0` 关闭冷却。所有由 Engine 产生的通知（包括紧急/高优先级、`blocked`、卡住和 Shell 通知）都受该限制；`herdr-notice test` 直接发送，不受冷却影响。
 - 冷却期内到达的通知保留在内存中，不会在冷却到期时自动补发；冷却结束后的下一条通知会作为触发点，把静默期保留的消息与本次通知合并成 1 条汇总发送。
 - 单条首发（没有待发消息）保持原通知不变。汇总保留批次中最高的 Bark Level（`critical` > `timeSensitive` > `active` > `passive`）及对应提醒属性（`sound`、`call` 等），按优先级和最新时间排序，相同 `terminal+kind+state` 折叠并标注重覆次数，超过展示条数/长度时保留“另有 N 条”省略计数。
 - 每台机器最多保留 64 个折叠条目；超出时优先保留更高优先级和更新的条目，其余计入省略计数。冷却状态和待发内容仅存在于内存，进程重启后不会保留。

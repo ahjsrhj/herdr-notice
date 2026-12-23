@@ -103,7 +103,7 @@ func TestRoleAndPolicyRecognition(t *testing.T) {
 }
 
 func TestLabelsRoleChangeResetsBaselineWithoutNotification(t *testing.T) {
-	cfg := testConfig()
+	cfg := immediateBlockedConfig()
 	notifier := newFakeNotifier()
 	clock := newFakeClock(testBaseTime)
 	engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})

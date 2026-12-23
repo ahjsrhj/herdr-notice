@@ -119,7 +119,7 @@ func TestSnapshotDoesNotSynthesizeLostForMissingTerminals(t *testing.T) {
 }
 
 func TestSnapshotBaselineAllowsLaterRealTransition(t *testing.T) {
-	cfg := testConfig()
+	cfg := immediateBlockedConfig()
 	notifier := newFakeNotifier()
 	clock := newFakeClock(testBaseTime)
 	engine := mustNewEngine(t, cfg, Options{Notifier: notifier, Clock: clock})

@@ -101,7 +101,7 @@ func TestReplayRealHCSample(t *testing.T) {
 		t.Fatalf("replay messages = %d, want 20", len(messages))
 	}
 
-	cfg := testConfig()
+	cfg := immediateBlockedConfig()
 	cfg.Scope = "local"
 	cfg.SubagentStuckTimeoutMinutes = 0
 	notifier := newFakeNotifier()
@@ -163,7 +163,7 @@ func TestReplayRealHCSampleHandleMessage(t *testing.T) {
 	path := filepath.Join("..", "hc", "testdata", "hc-0.1.23", "events.jsonl")
 	messages := readReplayMessages(t, path)
 
-	cfg := testConfig()
+	cfg := immediateBlockedConfig()
 	cfg.Scope = "local"
 	cfg.SubagentStuckTimeoutMinutes = 0
 	notifier := newFakeNotifier()
